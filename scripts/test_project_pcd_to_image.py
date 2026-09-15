@@ -1,5 +1,3 @@
-# test_project_pcd_to_image.py
-
 import os
 import numpy as np
 import cv2

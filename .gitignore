@@ -1,23 +1,12 @@
 __pycache__/
+**/data/*
 *.pyc
+**/vision
+**/outputs/*
 
 .vscode/
 
-**/data/*
-!**/data/.gitkeep
-
-**/output/*
-!**/output/.gitkeep
-
-*.pcd
-*.ply
-*.las
-
-*.npy
-*.npz
-
-*.png
-*.jpg
-
-.env
+*.env
 venv/
+
+**/.DS_Store
