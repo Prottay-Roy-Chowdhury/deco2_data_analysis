@@ -423,10 +423,7 @@ def group_detections_by_id_overlap(records):
 
         all_ids = np.concatenate([rec["point_ids"] for rec in recs])
         det_idx = np.concatenate(
-            [
-                np.full(len(rec["point_ids"]), i, dtype=np.int32)
-                for i, rec in enumerate(recs)
-            ]
+            [np.full(len(rec["point_ids"]), i, dtype=np.int32) for i, rec in enumerate(recs)]
         )
         order = np.argsort(all_ids, kind="mergesort")
         sorted_ids = all_ids[order]
@@ -446,9 +443,7 @@ def group_detections_by_id_overlap(records):
 
         for member_idx in buckets.values():
             members = [recs[i] for i in member_idx]
-            combined_ids = np.unique(
-                np.concatenate([member["point_ids"] for member in members])
-            )
+            combined_ids = np.unique(np.concatenate([member["point_ids"] for member in members]))
             groups.append(
                 {
                     "class": cls_name,
@@ -632,15 +627,12 @@ def main():
             np.save(str(classes_dir / f"{stem}_view_count.npy"), votes[cls_ids])
         overlap_2plus = int(np.count_nonzero(votes[cls_ids] >= 2)) if len(cls_ids) else 0
         class_fusion[cls_name] = {
-            "unique_points": int(len(cls_ids)),
+            "unique_points": len(cls_ids),
             "overlap_2plus": overlap_2plus,
             "view_counts": view_count_histogram(votes, cls_ids),
             "per_image_points": image_counts_by_class.get(cls_name, {}),
         }
-        print(
-            f"  {cls_name}: {len(cls_ids)} unique IDs "
-            f"({overlap_2plus} seen in 2+ views)"
-        )
+        print(f"  {cls_name}: {len(cls_ids)} unique IDs ({overlap_2plus} seen in 2+ views)")
 
     fused_ids = unique_ids_from_votes(votes_all, args.min_views)
     fused_ids, fused_xyz, fused_rgb = extract_by_ids(fused_ids, points_world, colors)
@@ -675,7 +667,7 @@ def main():
             {
                 "name": obj_name,
                 "class": group["class"],
-                "unique_points": int(len(obj_ids)),
+                "unique_points": len(obj_ids),
                 "images": views_in_group,
                 "detections": [
                     {
@@ -699,7 +691,7 @@ def main():
         "pcd": str(args.pcd),
         "min_views": args.min_views,
         "images": processed_images,
-        "fused_points": int(len(fused_ids)),
+        "fused_points": len(fused_ids),
         "fused_overlap_2plus": (
             int(np.count_nonzero(votes_all[fused_ids] >= 2)) if len(fused_ids) else 0
         ),

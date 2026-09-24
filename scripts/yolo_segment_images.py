@@ -23,6 +23,8 @@ DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "yolo_segmentation"
 # --images on the command line still overrides this list.
 IMAGE_NAMES = [
     "03522.png",
+    "03594.png",
+    "03961.png",
 ]
 
 MASK_COLORS = [
