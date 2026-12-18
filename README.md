@@ -1,225 +1,215 @@
 # deco2_data_analysis
 
-Segment facade objects in selected COLMAP images with a trained YOLO11m model, then crop the matching 3D points from the reconstructed point cloud. Detections of the same class are merged into one PCD per category.
+Review building elements in Open3D. The desktop app combines two sources:
 
-Run the two scripts in order, from the repo root:
+- YOLO masks fused across COLMAP views
+- structural proposals from the point cloud itself
 
-1. `scripts/yolo_segment_images.py` — segment a chosen subset of images and write masks, polygons, and `detections.json`
-2. `scripts/pointcloud_extract_pcd.py` — project the point cloud into those views and crop by mask
+You can review geometry without images. The usual Irish Demo path starts in the GUI.
 
-The second script reads whatever the first script wrote. Changing the image list means re-running both.
+## Start
 
-## File structure
-
-```text
-deco2_data_analysis/
-  README.md
-  requirements.txt
-  scripts/
-    yolo_segment_images.py       # step 1: YOLO segmentation
-    pointcloud_extract_pcd.py    # step 2: crop the point cloud
-  deco2_segmentation_yolo11m/    # trained model and training plots
-    weights/
-      best.pt                    # weights used by default
-      last.pt
-    args.yaml
-    results.csv
-    *.png                        # training / validation curves
-  data/                          # local scan, gitignored
-    PCD/
-      all_raw_points.pcd
-    Colmap/
-      images/                    # sequential frames, e.g. 03522.png
-      sparse/0/
-        cameras.txt              # intrinsics
-        images.txt               # poses (name must match the image file)
-  outputs/                       # generated, gitignored
-    yolo_segmentation/
-    pointcloud_extract/
-  vision/                        # optional local environment, gitignored
-```
-
-`data/` and `outputs/` are not in git. Place the scan in `data/` before the first run. Image file names in `Colmap/images/` must match the `NAME` column in `sparse/0/images.txt`.
-
-Model classes in `best.pt`:
-
-| id | name |
-|---:|------|
-| 0 | wood |
-| 1 | windows |
-| 2 | green panel |
-| 3 | lights |
-
-`lights` is written only when that class is actually detected.
-
-## Setup
-
-Python 3.10+ and the packages in `requirements.txt`:
-
-```text
-numpy
-opencv-python
-ultralytics
-open3d
-scipy
-```
-
-This repo uses a local environment at `vision/`:
+Use Python 3.10–3.12. This repo was checked on Windows with Python 3.12 and Open3D 0.19.
 
 ```bat
 vision\Scripts\python.exe -m pip install -r requirements.txt
+vision\Scripts\python.exe scripts\pointcloud_gui.py
 ```
 
-Any other environment works the same way:
+`requirements.txt` needs `numpy`, `opencv-python`, `ultralytics`, `open3d>=0.19`, and `scipy`.
+
+Place the scan in `data/` before the first launch. `data/` and `outputs/` are gitignored.
+
+```text
+data/
+  PCD/all_raw_points.pcd
+  Colmap/images/                 # frame names must match images.txt
+  Colmap/sparse/0/cameras.txt
+  Colmap/sparse/0/images.txt
+```
+
+The Irish Demo checkpoint labels, in ID order, are `windows`, `wooden floor`, `green panel`, `lights`, `walls`, `ceiling`, `human`, and `furnitures`. IDs come from the checkpoint. `windows` is ID 0 in this model and ID 1 in the older model. The old `wood` label is a different class from `wooden floor`.
+
+A normal launch of the default scan reopens the last fusion that loaded successfully. The first launch, or a launch after that file is removed, opens `outputs/irish_demo/pointcloud_extract/fusion.json` when it exists.
+
+## GUI workflow
+
+### 1. Review the loaded fusion
+
+The **Review** tab lists vision elements. Toggle **Source / working**, **Vision**, and **Geometry / clusters**. Select a row, or Ctrl+click a visible point. **Isolate selection** hides the other elements. **Include selected element in report**, **Include listed**, and **Exclude all** choose report rows. Layer visibility does not change report inclusion.
+
+![Review tab with fused vision elements](docs/screenshots/review.png)
+
+### 2. Choose camera frames
+
+Open **Trajectory**. The map shows the COLMAP path on a sampled cloud. The strip is cumulative 3D distance in native units. The frame list marks planned picks, frames recorded by YOLO, and frames that contributed points to fusion.
+
+The app starts with about one view per 50 usable photos. Change **Usable photos per view** and click **Sample whole library**, or set **From**, **Through**, and **Additional frames**, then click **Suggest in range**. Sampling uses pose and photo availability. It does not judge photo quality, heading, or overlap.
+
+Prefer frames that show a whole element, stand farther from the wall, face an elevation, and are spaced along the walk. Neighboring frames such as `03522.png` and `03523.png` repeat the same facade.
+
+![Trajectory tab with the camera path and frame list](docs/screenshots/trajectory.png)
+
+### 3. Run segmentation and fusion
+
+Click **Run segmentation + fusion**. Opening the GUI does not run inference. Progress appears in the status bar. Each attempt is saved under `outputs/irish_demo/vision_runs/run_<id>/` with a `pipeline.log`.
+
+A successful run replaces the vision layer and becomes the fusion that the next launch opens. The working cloud and geometry stay as they are. A failed run, or a run with no reviewable elements, leaves the current vision layer in place.
+
+**Load fusion.json** opens an older run. **Export YOLO list** writes the selected frames for a separate segmentation command.
+
+### 4. Crop detached points
+
+Open **Crop box**. Choose **Working cloud + vision**, click **Fit box to target**, then adjust center, size, and rotation until the yellow box encloses the region to keep. **Top view** looks down the up axis used at fit time. Click **Keep points inside box** only after checking the preview.
+
+![Crop box fitted around the scan](docs/screenshots/crop.png)
+
+A **Working cloud + vision** or **Vision elements** crop is reused for new vision results during this session. The status reports how many elements remain inside. **Clear crop reuse**, then reload fusion, restores the uncropped elements. Restarting the app clears that reuse. The box is also written to `outputs/irish_demo/crop.json` for Gaussian preview.
+
+Cropping changes the current review. It does not edit the original PCD or fusion files. **Reset working cloud** restores the working points.
+
+### 5. Propose structure
+
+Open **Processing**. Confirm an up direction with **Manual up XYZ** (`0, 0, 1` is only a starting value) or **Load calibrated IMU JSON**, then click **Segment structure**.
+
+The same tab can downsample, remove statistical outliers, or split the working cloud or a selected element with DBSCAN. Working-cloud clustering uses a voxelized copy. Splitting an element replaces it with clusters. Gray noise is hidden and excluded by default. Editing the working cloud drops stale geometry proposals and leaves the vision results and the original source in place.
+
+![Processing tab for cleanup and structure proposals](docs/screenshots/processing.png)
+
+Geometry proposals are walls, floors, ceilings, and beam candidates. They are review labels, not verified building components. Unclassified points are hidden and excluded by default.
+
+### 6. Measure and export areas
+
+Open **Area report**. Choose **Fast** or **Detailed**, set the maximum triangle edge, and set meters per cloud unit only when the scan scale is known (`1` for meters, `0.001` for millimeters, `0` when unknown). Click **Calculate areas**, then **Export HTML + CSV**.
+
+![Area report controls](docs/screenshots/area.png)
+
+Both modes use planar triangulation for nearly flat surfaces and 3D ball pivoting for curved surfaces. **Detailed** uses the consolidated samples. **Fast** thins only enough to stay within 60,000 planar or 24,000 non-planar samples, and it does not increase the edge limit. If Fast still cannot measure an element, try Detailed or split the element. Areas describe observed surfaces. They do not fill hidden surfaces. Subtotals stay separate by method.
+
+Hover a status cell for the estimator and any thinning note. Recalculation reuses unchanged measurements at the same settings.
+
+Keep **Include trajectory and camera views in HTML** enabled when the report should link area rows to frames. Keep the sibling `*_assets_*` folder with any HTML you still want to open. Re-exporting the same HTML name replaces that folder. **Export camera analysis** on the Trajectory tab exports the camera report without calculating areas.
+
+### 7. Preview Gaussians
+
+On **Crop box**, click **Preview Gaussians** after cropping outliers. The preview uses the current working cloud. You can also run:
 
 ```bat
-python -m pip install -r requirements.txt
+vision\Scripts\python.exe scripts\pointcloud_splats.py --view
 ```
 
-Commands below use `vision\Scripts\python.exe`. Replace that with `python` if you use another environment.
+That writes `outputs/irish_demo/splats/scene.ply`, `scene.json`, and `index.html`, then opens a local viewer. `--downsampled` uses `data/PCD/all_downsampled_points.pcd` and writes `outputs/irish_demo/splats_downsampled/`. Close the Python process to stop the server.
 
-## Choosing images
+## What the next launch restores
 
-The COLMAP folder is a dense sampling of a circular walk around the facade. Frame numbers increase along that path, so `03522.png` and `03523.png` are neighboring cameras, not two independent views.
+The last successful fusion for the default scan is stored in `outputs/irish_demo/last_fusion.json`. The next `scripts/pointcloud_gui.py` launch opens that manifest when the file still exists and matches the source cloud. If it is missing or invalid, the app falls back to `outputs/irish_demo/pointcloud_extract/fusion.json`.
 
-Use a small subset. A full pass over every frame repeats the same facade, projects the whole cloud once per frame, and lets near-duplicate views count as separate observations when you later raise `--min-views`.
+These stay in the current session:
 
-Pick frames with these properties:
+- working-cloud edits
+- geometry proposals and clusters
+- the confirmed up direction
+- report include and exclude choices
+- calculated areas
+- vision crop reuse
 
-1. **Semantic content.** The frame should show recognizable facade objects — windows, wood cladding, green panels, lights — large enough to segment and mostly complete inside the image. Skip sky, ground, blur, and frames filled by a blank wall or a single cropped patch.
-2. **Farther standoff.** Prefer a view taken back from the wall, still on the scan path, over a close-up. A farther frame shows a whole part of the elevation, so one detection corresponds to an object. A close frame crops that object, and one mask often mixes the near wall with whatever is visible through an opening.
-3. **Spaced along the circle.** Walk the sequence and keep a frame only when the camera has moved to a new part of the facade. Cover each side with a few such views. Leave enough shared content that the same window or panel can appear in two chosen frames, which is what `--min-views 2` uses, and leave a clear gap so those two frames are not neighbors.
-4. **Facing the facade.** Prefer a view aimed at an elevation. At a corner the camera looks along the wall, objects become thin, and a mask spills onto the next face.
+`--fusion path\to\fusion.json` still overrides the remembered file. A custom `--pcd` does not load the Irish Demo pointer.
 
-A practical start is a handful of frames per facade side, then add a frame only when the segmentation preview shows an object or a face the current set misses. The default list in `scripts/yolo_segment_images.py` is one such subset:
+## Optional command-line batch
 
-```python
-IMAGE_NAMES = [
-    "03522.png",
-    "03594.png",
-    "03961.png",
-]
-```
-
-After step 1, open `outputs/yolo_segmentation/previews/`. Drop a name from the list when the overlay is fragmented, low-confidence, or mostly one close surface, then run both steps again.
-
-Three ways to set the list, in this order of priority:
-
-| method | when it is used |
-|--------|-----------------|
-| `--images 03522.png 03594.png` | always overrides the list in the script |
-| `IMAGE_NAMES` at the top of `yolo_segment_images.py` | used when `--images` is omitted |
-| interactive picker | used only when `--images` is omitted and `IMAGE_NAMES` is empty |
-
-Picker keys: `a` / `d` previous and next frame, `[` / `]` jump 10 frames along the path, `space` toggle the current frame, `enter` confirm, `q` quit with nothing selected.
-
-## 1. Segment images
-
-```bat
-vision\Scripts\python.exe scripts\yolo_segment_images.py
-```
+Use these when you want a fixed image list outside the GUI. The GUI run is the normal path.
 
 ```bat
 vision\Scripts\python.exe scripts\yolo_segment_images.py --images 03522.png 03594.png 03961.png
-vision\Scripts\python.exe scripts\yolo_segment_images.py --classes windows wood
-vision\Scripts\python.exe scripts\yolo_segment_images.py --conf 0.25 --device 0
-```
-
-| flag | default | effect |
-|------|---------|--------|
-| `--images` | `IMAGE_NAMES` in the script | file names to segment |
-| `--image-dir` | `data/Colmap/images` | folder of COLMAP images |
-| `--weights` | `deco2_segmentation_yolo11m/weights/best.pt` | YOLO weights |
-| `--output-dir` | `outputs/yolo_segmentation` | where masks and the manifest are written |
-| `--classes` | all classes | keep these class names or ids |
-| `--conf` | `0.25` | detection confidence |
-| `--iou` | `0.7` | NMS IoU |
-| `--imgsz` | `640` | inference size |
-| `--device` | auto | e.g. `0` or `cpu` |
-| `--approx-eps` | `0.002` | polygon simplification, relative to contour length |
-
-Writes `outputs/yolo_segmentation/`:
-
-```text
-detections.json                          # manifest read by step 2
-masks/03522_01_green_panel.png           # one binary mask per detection
-polygons/03522_01_green_panel.json       # simplified contour of that mask
-previews/03522.png                       # image with masks, boxes, labels
-```
-
-Check the previews before extraction. Step 2 trusts this manifest.
-
-## 2. Extract point clouds
-
-```bat
 vision\Scripts\python.exe scripts\pointcloud_extract_pcd.py
 ```
 
+Segmentation writes `outputs/irish_demo/yolo_segmentation/`:
+
+```text
+detections.json
+masks/03522_01_green_panel.png
+polygons/03522_01_green_panel.json
+previews/03522.png
+```
+
+Extraction writes `outputs/irish_demo/pointcloud_extract/`:
+
+```text
+fusion.json
+fused.pcd
+classes/windows.pcd
+instances/windows_01.pcd
+views/03522/03522_preview.png
+```
+
+Useful flags:
+
+| script | flag | default | effect |
+|--------|------|---------|--------|
+| segment | `--images` | `IMAGE_NAMES` in the script | frames to segment |
+| segment | `--classes` | all classes | keep these names or ids |
+| segment | `--conf` | `0.25` | detection confidence |
+| extract | `--min-views` | `1` | keep a point only when this many selected images see it |
+| extract | `--depth-margin` | off | keep points near the median masked depth |
+| extract | `--no-save-instances` | instances on | skip the per-element PCDs the GUI needs |
+
+`--min-views 2` needs frames that actually see the same objects from separated positions. One frame, or frames with no overlap, removes the points.
+
+For each image with a COLMAP pose, extraction transforms world points into the camera, projects them with the pinhole `K`, keeps the closest point per pixel, and keeps points inside a YOLO mask. Shared 3D IDs of the same class are grouped. Two masks from the same frame cannot satisfy `--min-views 2`. The cloud must already be aligned with the COLMAP poses.
+
+## Calibrated IMU up
+
+Use this only when the log columns, a stationary interval, and the sensor-to-cloud rotation are known for this scan. Do not reuse an example calibration.
+
+```json
+{
+  "log": "imu.txt",
+  "time_column": 0,
+  "accel_columns": [4, 5, 6],
+  "stationary_interval": [10.0, 11.0],
+  "sensor_to_cloud_rotation": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+  "acceleration_to_up_sign": 1
+}
+```
+
+`log` is relative to the JSON file, or absolute. The default input is numeric and whitespace-delimited. Set `"delimiter": ","` for CSV. `+1` means stationary acceleration points up. The app derives only the up direction.
+
+## Files
+
+```text
+scripts/pointcloud_gui.py            # desktop review
+scripts/pointcloud_vision_run.py     # GUI-triggered YOLO and fusion
+scripts/yolo_segment_images.py       # optional batch segmentation
+scripts/pointcloud_extract_pcd.py    # optional batch fusion
+scripts/pointcloud_geometry.py
+scripts/pointcloud_report.py
+scripts/pointcloud_trajectory.py
+scripts/pointcloud_splats.py
+docs/screenshots/                    # workflow images in this README
+outputs/irish_demo/last_fusion.json  # last fusion opened by the GUI
+outputs/irish_demo/vision_runs/      # one folder per GUI run
+```
+
+## Verification
+
 ```bat
-vision\Scripts\python.exe scripts\pointcloud_extract_pcd.py --classes windows
-vision\Scripts\python.exe scripts\pointcloud_extract_pcd.py --min-views 2
-vision\Scripts\python.exe scripts\pointcloud_extract_pcd.py --save-instances
-vision\Scripts\python.exe scripts\pointcloud_extract_pcd.py --depth-margin 0.15
+vision\Scripts\python.exe -B -m unittest discover -s tests -v
+vision\Scripts\python.exe -B tests\smoke_pointcloud_gui.py
 ```
 
-| flag | default | effect |
-|------|---------|--------|
-| `--seg-dir` | `outputs/yolo_segmentation` | folder that contains `detections.json` |
-| `--pcd` | `data/PCD/all_raw_points.pcd` | source cloud |
-| `--image-dir` | path stored in the manifest | images used for previews |
-| `--cameras-txt` | `data/Colmap/sparse/0/cameras.txt` | intrinsics |
-| `--images-txt` | `data/Colmap/sparse/0/images.txt` | poses |
-| `--output-dir` | `outputs/pointcloud_extract` | extraction results |
-| `--classes` | all classes in the manifest | keep these class names or ids |
-| `--min-views` | `1` | keep a 3D point only if at least this many selected images contain it |
-| `--min-depth` | `0.1` | ignore points closer than this to the camera, in meters |
-| `--depth-margin` | off | after masking, keep points within this many meters of the median masked depth |
-| `--no-zbuffer` | z-buffer on | keep every in-frustum point inside a mask, including points behind the surface |
-| `--save-instances` | off | also write one PCD per object group, and a merged PCD per view |
-| `--use-polygons` | off | rasterize saved polygons instead of loading mask PNGs |
+The smoke test needs the local scan and the original Irish Demo vision output. It loads that default extract directly.
 
-`--min-views 2` is useful once the chosen frames actually look at the same objects from separated positions on the circle. With a single frame, or with frames that do not overlap, it removes points.
+To compare area runtime on a saved run:
 
-Writes `outputs/pointcloud_extract/`:
-
-```text
-fused.pcd                    # all kept points, every class
-fused_ids.npy                # row indices into the source PCD
-fused_view_count.npy         # how many selected images saw each fused point
-fusion.json                  # per-class counts, per-object image lists
-summary.txt                  # short text report of the same run
-classes/
-  green_panel.pcd
-  green_panel_ids.npy
-  green_panel_view_count.npy
-  windows.pcd
-  wood.pcd
-views/
-  03522/
-    03522_preview.png        # masks plus the projected points that were kept
-    03522_merged_mask.png
+```bat
+vision\Scripts\python.exe -B tests\benchmark_pointcloud_area.py --fusion outputs\irish_demo\vision_runs\run_mc8kwrtc\fusion\fusion.json --element wooden_floor_03 --element windows_02
 ```
 
-`--save-instances` adds:
+In one local run at a maximum edge of 0.18 cloud units:
 
-```text
-instances/windows_01.pcd     # one object after merging detections that share 3D ids
-instances/windows_01_ids.npy
-views/03522/03522_merged.pcd
-views/03522/03522_merged_ids.npy
-```
-
-On the default three images (`03522`, `03594`, `03961`) with `--min-views 1`, a recent run kept about 108k green-panel points, 171k window points, and 133k wood points. Exact counts change with the image list and the flags above. Read `summary.txt` for the run you just finished.
-
-## How extraction works
-
-For each image in `detections.json` that has a COLMAP pose:
-
-1. Transform world points with `X_cam = R * X_world + t`. The quaternion in `images.txt` is `qw qx qy qz`.
-2. Project with the pinhole `K` from `cameras.txt` (`fx fy cx cy`).
-3. Keep the closest point per pixel, unless `--no-zbuffer` is set.
-4. Keep points whose pixel lies inside a YOLO mask. `--depth-margin` can drop points far from that mask's median depth.
-5. Record the source-cloud row id. The same id hit by several images of the same class is stored once.
-6. `--min-views` drops ids seen in fewer images than requested. Each class is then cropped from the source cloud in one pass.
-
-Detections of the same class that share any 3D id are treated as one object. With `--save-instances`, that group is written as its own PCD. The class PCD is the union of those groups.
+- Dense plane, 160,000 points: Fast 0.59 s / 40,401 samples; Detailed 1.67 s / 160,000 samples. Both returned 144.
+- Open cylindrical patch, 160,000 points: Fast 2.95 s / 23,868 samples, area 40.69; Detailed 24.04 s / 86,112 samples, area 30.74. The known area is 42.
+- Irish Demo `wooden_floor_03`, 135,881 points: Fast 22.05; Detailed 22.17.
+- Irish Demo `windows_02`, 302,719 points: Fast 44.21; Detailed 44.09.
+- Irish Demo `walls_01`, 837,482 points: Fast returned no area. 72,985 samples remained at the coarsest supported voxel.

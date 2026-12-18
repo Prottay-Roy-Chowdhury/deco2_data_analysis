@@ -1,0 +1,691 @@
+import csv
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import unquote
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+import open3d as o3d
+from scipy.spatial.transform import Rotation
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import pointcloud_extract_pcd as fusion
+import pointcloud_crop as crop
+import pointcloud_geometry as geometry
+import pointcloud_gui as review
+import pointcloud_report as report
+import pointcloud_trajectory as trajectory
+import yolo_segment_images as yolo
+import pointcloud_vision_run as vision_run
+
+
+IRISH_LABELS = {
+    0: "windows", 1: "wooden floor", 2: "green panel", 3: "lights",
+    4: "walls", 5: "ceiling", 6: "human", 7: "furnitures",
+}
+
+
+def cloud(points):
+    return o3d.geometry.PointCloud(o3d.utility.Vector3dVector(np.asarray(points, dtype=float)))
+
+
+def sheet(a, b, constant, axis=2):
+    a, b = np.meshgrid(a, b)
+    points = np.column_stack([a.ravel(), b.ravel()])
+    return np.insert(points, axis, constant, axis=1)
+
+
+def cylinder_patch(count, height):
+    rng = np.random.default_rng(42)
+    angle, z = np.meshgrid(np.linspace(-0.9, 0.9, count), np.linspace(0, height, count))
+    # Break the exact co-circular grid inside the patch, keeping its known boundary.
+    angle[:, 1:-1] += rng.uniform(-0.16, 0.16, (count, count - 2)) * 1.8 / (count - 1)
+    z[1:-1, :] += rng.uniform(-0.16, 0.16, (count - 2, count)) * height / (count - 1)
+    return np.column_stack([np.cos(angle.ravel()), np.sin(angle.ravel()), z.ravel()])
+
+
+class VisionTests(unittest.TestCase):
+    def test_labels_are_model_specific(self):
+        self.assertIn("Irish-Demo", str(yolo.DEFAULT_WEIGHTS))
+        self.assertEqual(yolo.parse_class_filter(["windows", "wooden floor", "7"], IRISH_LABELS), {0, 1, 7})
+        old = {"0": "wood", "1": "windows"}
+        new = {str(k): v for k, v in IRISH_LABELS.items()}
+        self.assertTrue(fusion.detection_allowed({"cls_id": 1, "cls_name": "windows"},
+                                                fusion.parse_class_filter(["windows"], old)))
+        self.assertTrue(fusion.detection_allowed({"cls_id": 0, "cls_name": "windows"},
+                                                fusion.parse_class_filter(["windows"], new)))
+
+    def test_unique_view_support_and_transitive_grouping(self):
+        def det(image, ids, label="windows"):
+            return {"image": image, "class": label, "point_ids": np.array(ids)}
+
+        groups = fusion.group_detections_by_id_overlap([
+            det("first", [0, 1]), det("first", [0, 1, 2]), det("second", [2, 3]),
+            det("third", [3, 5]), det("unrelated", [10]), det("second", [0], "walls"),
+        ])
+        self.assertEqual(len(groups), 3)
+        ids, counts, views = fusion.object_view_support(groups[0], min_views=2)
+        np.testing.assert_array_equal(ids, [2, 3])
+        np.testing.assert_array_equal(counts, [2, 2])
+        self.assertEqual(views, ["first", "second", "third"])
+        ids, _, _ = fusion.object_view_support(groups[1], min_views=2)
+        self.assertEqual(ids.size, 0)
+
+    def test_vision_loader_accepts_legacy_and_requires_matching_cloud(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.pcd"
+            manifest = root / "fusion.json"
+            instances = root / "instances"
+            instances.mkdir()
+            o3d.io.write_point_cloud(str(instances / "windows_01.pcd"), cloud([[0, 0, 0]]))
+            payload = {"pcd": str(source), "objects": [
+                {"name": "windows_01", "class": "windows", "unique_points": 1, "images": ["a.png"]}
+            ]}
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            element, = review.load_vision(manifest, source)
+            self.assertEqual((element.label, element.views), ("windows", ("a.png",)))
+            with self.assertRaisesRegex(ValueError, "different source"):
+                review.load_vision(manifest, root / "other.pcd")
+            payload["version"] = 2
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "No per-element"):
+                review.load_vision(manifest, source)
+
+
+class LastFusionTests(unittest.TestCase):
+    def _write_fusion(self, path, source):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pcd": str(source), "objects": []}), encoding="utf-8")
+        return path
+
+    def test_remember_last_fusion_and_prefer_it_on_startup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "all_raw_points.pcd"
+            default = self._write_fusion(root / "pointcloud_extract" / "fusion.json", source)
+            latest = self._write_fusion(root / "vision_runs" / "run_latest" / "fusion" / "fusion.json", source)
+            pointer = root / "last_fusion.json"
+            with patch.object(review, "SOURCE", source):
+                self.assertEqual(review.remember_fusion(source, latest, pointer), pointer)
+                saved = json.loads(pointer.read_text(encoding="utf-8"))
+                self.assertEqual(Path(saved["pcd"]), source.resolve())
+                self.assertEqual(Path(saved["fusion"]), latest.resolve())
+                self.assertEqual(
+                    review.resolve_startup_fusion(source, default=default, pointer=pointer),
+                    latest.resolve(),
+                )
+
+    def test_missing_remembered_fusion_falls_back_to_default_extract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "all_raw_points.pcd"
+            default = self._write_fusion(root / "pointcloud_extract" / "fusion.json", source)
+            latest = self._write_fusion(root / "vision_runs" / "run_latest" / "fusion" / "fusion.json", source)
+            pointer = root / "last_fusion.json"
+            with patch.object(review, "SOURCE", source):
+                review.remember_fusion(source, latest, pointer)
+                latest.unlink()
+                self.assertEqual(
+                    review.resolve_startup_fusion(source, default=default, pointer=pointer),
+                    default,
+                )
+                pointer.write_text("{", encoding="utf-8")
+                self.assertEqual(
+                    review.resolve_startup_fusion(source, default=default, pointer=pointer),
+                    default,
+                )
+
+    def test_explicit_fusion_overrides_remembered_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "all_raw_points.pcd"
+            default = self._write_fusion(root / "pointcloud_extract" / "fusion.json", source)
+            latest = self._write_fusion(root / "vision_runs" / "run_latest" / "fusion" / "fusion.json", source)
+            explicit = self._write_fusion(root / "manual" / "fusion.json", source)
+            pointer = root / "last_fusion.json"
+            with patch.object(review, "SOURCE", source):
+                review.remember_fusion(source, latest, pointer)
+                self.assertEqual(
+                    review.resolve_startup_fusion(
+                        source, explicit, default=default, pointer=pointer
+                    ),
+                    explicit,
+                )
+                self.assertIsNone(
+                    review.resolve_startup_fusion(
+                        root / "other.pcd", default=default, pointer=pointer
+                    )
+                )
+
+
+class CropTests(unittest.TestCase):
+    def test_incoming_fusion_can_be_valid_but_entirely_outside_crop(self):
+        source = review.Element("V:one", "wall", "vision", cloud([[5, 0, 0]]))
+        with patch.object(review, "load_vision", return_value=[source]):
+            box = crop.crop_box((0, 0, 0), (2, 2, 2), 0, (0, 0, 1))
+            elements, total = review.load_vision_for_review(None, None, box, require_elements=True)
+        self.assertEqual((elements, total), ([], 1))
+        self.assertIn("0/1", review.vision_load_message(elements, total, box))
+        self.assertEqual(len(source.cloud.points), 1)
+
+    def test_rotated_box_crops_detached_points_and_preserves_colors(self):
+        rotation = crop.box_rotation((0, 1, 0), 32)
+        center = np.array([4.0, -3.0, 7.0])
+        points = np.array([[0, 0, 0], [1.9, 0.9, 0.4], [2.4, 0, 0], [0, 0, 0.8]])
+        source = cloud(points @ rotation.T + center)
+        colors = np.arange(12, dtype=float).reshape((4, 3)) / 12
+        source.colors = o3d.utility.Vector3dVector(colors)
+        result = source.crop(crop.crop_box(center, (4, 2, 1), 32, (0, 1, 0)))
+        np.testing.assert_allclose(np.asarray(result.points), np.asarray(source.points)[:2])
+        np.testing.assert_allclose(np.asarray(result.colors), colors[:2])
+        self.assertEqual(len(source.points), 4)
+
+    def test_fit_tracks_dominant_yaw_without_fitting_isolated_points(self):
+        surface = sheet(np.linspace(-4, 4, 65), np.linspace(-1, 1, 21), 0)
+        points = surface @ crop.box_rotation((0, 0, 1), 35).T + [1, 2, 0]
+        points = np.concatenate((points, [[60, 70, 50], [-40, -40, 100]]))
+        center, size, yaw = crop.fit_crop_box(points, (0, 0, 1))
+        self.assertAlmostEqual(yaw, 35, delta=2)
+        self.assertLess(size[0], 9)
+        result = cloud(points).crop(crop.crop_box(center, size, yaw, (0, 0, 1)))
+        self.assertGreater(len(result.points), len(surface) * 0.94)
+        self.assertLess(len(result.points), len(points))
+        with self.assertRaisesRegex(ValueError, "positive"):
+            crop.crop_box(center, (4, 0, 1), yaw, (0, 0, 1))
+
+
+class GeometryTests(unittest.TestCase):
+    def test_calibrated_and_manual_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            samples = [[i, 1 if i < 10 else 8, 0, 0] for i in range(12)]
+            np.savetxt(folder / "imu.txt", samples)
+            data = {
+                "log": "imu.txt", "time_column": 0, "accel_columns": [1, 2, 3],
+                "stationary_interval": [1, 8],
+                "sensor_to_cloud_rotation": [[0, 0, -1], [0, 1, 0], [1, 0, 0]],
+            }
+            config = folder / "imu.json"
+            config.write_text(json.dumps(data), encoding="utf-8")
+            np.testing.assert_allclose(geometry.calibrated_up(config).vector, [0, 0, 1])
+            data["stationary_interval"] = [5, 11]
+            config.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "too variable"):
+                geometry.calibrated_up(config)
+            data["sensor_to_cloud_rotation"][0][2] = 1
+            config.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "rotation"):
+                geometry.calibrated_up(config)
+        np.testing.assert_allclose(geometry.manual_up([0, 10, 0]).vector, [0, 1, 0])
+        with self.assertRaises(ValueError):
+            geometry.manual_up([0, 0, 0])
+
+    def test_rotated_room_structural_patches(self):
+        x, y = np.linspace(0, 4, 45), np.linspace(0, 3, 34)
+        z = np.linspace(0.10, 2.90, 32)
+        rotated = Rotation.from_euler("xy", [34, 20], degrees=True)
+        beam = sheet(np.linspace(0.8, 3.2, 36), np.linspace(1.38, 1.62, 5), 2.65)
+        points = np.vstack([
+            sheet(x, y, 0), sheet(x, y, 3), sheet(y, z, 0, axis=0),
+            sheet(y, z, 4, axis=0), beam,
+        ])
+        original = cloud(rotated.apply(points))
+        o3d.utility.random.seed(11)
+        settings = geometry.GeometrySettings(0.04, 0.02, 0.16, 20, 12)
+        results = geometry.segment_structure(original, geometry.manual_up(rotated.apply([0, 0, 1])), settings)
+        self.assertTrue({"floor", "wall", "ceiling", "beam candidate"} <= {r.label for r in results})
+        self.assertEqual(sum(len(r.cloud.points) for r in results), len(original.voxel_down_sample(0.04).points))
+
+    def test_clustering_separates_disconnected_points_and_noise(self):
+        points = sheet(np.linspace(0, 0.2, 5), np.linspace(0, 0.2, 5), 0)
+        groups, noise = geometry.cluster_indices(cloud(np.vstack([points, points + 2, [[9, 9, 9]]])), 0.08, 3)
+        self.assertEqual([len(g) for g in groups], [25, 25])
+        np.testing.assert_array_equal(noise, [50])
+
+
+class AreaTests(unittest.TestCase):
+    def test_observed_area_excludes_opening_and_scales_quadratically(self):
+        points = sheet(np.linspace(0, 2, 41), np.linspace(0, 2, 41), 0)
+        hole = np.all((points[:, :2] > 0.50001) & (points[:, :2] < 1.49999), axis=1)
+        samples = cloud(Rotation.from_euler("y", 35, degrees=True).apply(points[~hole]))
+        for mode in report.AREA_MODES:
+            with self.subTest(mode=mode):
+                native = report.estimate_area(samples, report.AreaSettings(0.085, mode=mode))
+                metric = report.estimate_area(samples, report.AreaSettings(0.085, 0.5, mode))
+                self.assertAlmostEqual(native.area, 3.0, delta=0.015)
+                self.assertAlmostEqual(metric.area, 0.75, delta=0.004)
+        self.assertEqual(report.AreaSettings(0.085, 0.5).units, "m²")
+
+    def test_curved_area_uses_3d_after_fast_thinning(self):
+        samples = cloud(cylinder_patch(55, 1.3))
+        detailed = report.estimate_area(samples, report.AreaSettings(0.14, mode="Detailed"))
+        with patch.object(report, "FAST_3D_BUDGET", 1700):
+            fast = report.estimate_area(samples, report.AreaSettings(0.14))
+            repeated = report.estimate_area(samples, report.AreaSettings(0.14))
+        self.assertEqual(fast, repeated)
+        self.assertEqual(fast.estimator, "local 3D ball pivoting")
+        self.assertIn("Fast thinning:", fast.detail)
+        self.assertLessEqual(fast.sample_points, 1700)
+        self.assertGreater(detailed.sample_points, fast.sample_points)
+        self.assertAlmostEqual(detailed.area, 2.34, delta=0.03)
+        self.assertAlmostEqual(fast.area, 2.34, delta=0.08)
+        self.assertFalse(samples.has_normals())
+
+    def test_edge_limit_leaves_disconnected_patches_apart(self):
+        plane = sheet(np.linspace(0, 1, 45), np.linspace(0, 1, 45), 0)
+        curved = cylinder_patch(45, 1)
+        for mode in report.AREA_MODES:
+            for patch_points, offset, expected in ((plane, [1.5, 0, 0], 2.0), (curved, [0, 0, 1.5], 3.6)):
+                with self.subTest(mode=mode, expected=expected):
+                    samples = cloud(np.vstack([patch_points, patch_points + offset]))
+                    measured = report.estimate_area(samples, report.AreaSettings(0.14, mode=mode))
+                    self.assertAlmostEqual(measured.area, expected, delta=0.05)
+
+    def test_fast_planar_edges_must_also_be_supported_in_3d(self):
+        vertices = np.array([[0, 0], [1, 0], [1, 1], [0, 1], [0.5, 0.5]])
+        triangles = np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+        original = np.column_stack([vertices, [0, 0.1, 0, 0, 0]])
+        self.assertAlmostEqual(report._supported_area(vertices, triangles, 1.0), 1.0)
+        self.assertIsNone(report._supported_area(vertices, triangles, 1.0, support_vertices=original))
+
+    def test_fast_over_budget_does_not_run_unbounded_reconstruction(self):
+        samples = cloud(sheet(np.linspace(0, 2, 50), np.linspace(0, 2, 50), 0))
+        with patch.object(report, "FAST_PLANAR_BUDGET", 50), patch.object(report, "Delaunay") as triangulate:
+            result = report.estimate_area(samples, report.AreaSettings(0.14))
+            triangulate.assert_not_called()
+        self.assertIsNone(result.area)
+        self.assertIn("budget exceeded", result.detail)
+        self.assertIn("Detailed", result.detail)
+
+    def test_no_area_for_collinear_or_sparse_samples(self):
+        line = np.column_stack([np.linspace(0, 1, 35), np.zeros((35, 2))])
+        self.assertIsNone(report.estimate_area(cloud(line), report.AreaSettings(0.1)).area)
+        sparse = sheet(np.arange(5), np.arange(5), 0)
+        self.assertIsNone(report.estimate_area(cloud(sparse), report.AreaSettings(0.1)).area)
+
+    def test_exports_measurements_with_separate_method_subtotals(self):
+        rows = [
+            report.ReportRow("V:1", "<wall>", "vision", 200, report.Measurement(5.5, "test")),
+            report.ReportRow("G:1", "floor", "geometry", 300, report.Measurement(2.5, "test")),
+            report.ReportRow("G:2", "ceiling", "geometry", 10, report.Measurement(None, "none", "sparse")),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            html, csv_path = report.write_report(Path(tmp) / "area", rows, report.AreaSettings(0.1))
+            page = html.read_text(encoding="utf-8")
+            self.assertIn("<dt>Area mode</dt><dd>Fast</dd>", page)
+            self.assertIn("&lt;wall&gt;", page)
+            self.assertIn("<td>geometry</td><td>1 of 2</td><td>2.5</td>", page)
+            self.assertIn("<td>vision</td><td>1 of 1</td><td>5.5</td>", page)
+            with csv_path.open(encoding="utf-8-sig", newline="") as file:
+                data = list(csv.DictReader(file))
+            self.assertEqual(data[0]["units"], "native units²")
+            self.assertEqual(data[0]["area_mode"], "Fast")
+            self.assertEqual(data[-1]["observed_area"], "")
+            self.assertEqual(data[-1]["status"], "unmeasurable")
+
+
+class ViewportTests(unittest.TestCase):
+    def test_cluster_hues_survive_selection_and_geometry_replacement(self):
+        colors = [review.cluster_color(i) for i in range(24)]
+        self.assertEqual(len(set(colors)), len(colors))
+        app = object.__new__(review.ReviewApp)
+        original = review.Element("C1.1", "cluster", "cluster", cloud([[0, 0, 0]]), color=colors[0])
+        app.elements = {original.id: original}
+        unselected = app._element_material(original.id, 0, False)
+        app.elements[original.id] = review.replace(original, cloud=cloud([[1, 0, 0]]))
+        selected = app._element_material(original.id, 18, True)
+        np.testing.assert_allclose(unselected.base_color, selected.base_color)
+        np.testing.assert_allclose(selected.base_color[:3], colors[0])
+        self.assertGreater(selected.point_size, unselected.point_size)
+
+    def test_picking_prefers_front_point_and_ignores_points_behind_camera(self):
+        perspective = np.array([
+            [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, -1, -0.5], [0, 0, -1, 0],
+        ])
+        points = np.array([[0, 0, -4], [0, 0, -2], [0, 0, 2], [1, 0, -1]])
+        self.assertEqual(review.pick_depth(points, perspective, 50, 50, 100, 100, 3), 2)
+        self.assertEqual(review.pick_depth(points, perspective, 10, 50, 100, 100, 3), np.inf)
+
+
+class TrajectoryTests(unittest.TestCase):
+    @staticmethod
+    def poses():
+        # Deliberately unordered, with unpadded frame names and nontrivial R.
+        rot = Rotation.from_euler("z", 90, degrees=True).as_matrix()
+        return {
+            f"frame{i}.png": {"R": rot, "t": -rot @ coords, "cam_id": 1}
+            for i, coords in ((10, [6, 8, 0]), (11, [6, 9, 0]), (1, [0, 0, 0]),
+                              (2, [0, 3, 0]), (3, [0, 8, 0]), (4, [1, 8, 0]))
+        }
+
+    def test_orders_camera_centers_and_accumulates_3d_distance(self):
+        data = trajectory.Trajectory.from_poses(self.poses())
+        self.assertEqual(data.names, tuple(f"frame{i}.png" for i in [1, 2, 3, 4, 10, 11]))
+        np.testing.assert_allclose(data.centers[4], [6, 8, 0], atol=1e-10)
+        np.testing.assert_allclose(data.distance, [0, 3, 8, 9, 14, 15])
+        self.assertNotAlmostEqual(data.distance[4], np.linalg.norm(data.centers[4]))
+        self.assertEqual(trajectory.trajectory_plot(data, up=(0, 1, 0)).shape, (670, 1000, 3))
+
+    def test_suggestions_keep_anchors_and_skip_missing_photos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for n in (1, 2, 4, 10, 11):
+                (path / f"frame{n}.png").touch()
+            data = trajectory.Trajectory.from_poses(self.poses(), path)
+            manual = ("frame11.png", "frame2.png", "frame2.png")
+            coverage = trajectory.plan_coverage(data, manual, "frame1.png", "frame10.png", 9)
+            self.assertEqual(coverage.manual, ("frame2.png", "frame11.png"))
+            self.assertEqual(coverage.suggested, ("frame4.png",))
+            np.testing.assert_allclose([x[2] for x in coverage.before], [3, 11])
+            np.testing.assert_allclose([x[2] for x in coverage.after], [3, 6, 5])
+            self.assertNotIn("frame3.png", data.available)
+            self.assertIn("'frame2.png' 'frame4.png' 'frame11.png'",
+                          trajectory.yolo_command((*coverage.suggested, *coverage.manual)))
+            self.assertIn("--image-dir 'custom'' scan' --images",
+                          trajectory.yolo_command(coverage.suggested, Path("custom' scan")))
+
+    def test_spacing_stops_when_only_repeated_positions_remain(self):
+        names = ("1.png", "2.png", "3.png", "4.png", "5.png")
+        distance = np.array([0, 0, 3, 3, 6], dtype=float)
+        data = trajectory.Trajectory(names, {}, np.empty((5, 3)), distance, frozenset(names))
+        coverage = trajectory.plan_coverage(data, (names[0], names[-1]), names[0], names[-1], 3)
+        self.assertEqual(coverage.suggested, (names[2],))
+        self.assertEqual(max(gap[2] for gap in coverage.after), 3)
+
+    def test_library_budget_keeps_manual_and_covers_usable_endpoints(self):
+        names = tuple(f"{i}.png" for i in range(12))
+        distance = np.array([0, 1, 2, 3, 4, 5, 6, 12, 21, 22, 23, 24], dtype=float)
+        eligible = frozenset(names[1:-1])
+        data = trajectory.Trajectory(names, {}, np.empty((len(names), 3)), distance, eligible)
+        baseline = (names[2], "absent.png")
+        coverage = trajectory.plan_library_coverage(data, baseline, 2)
+        self.assertEqual(coverage.manual, baseline)
+        self.assertEqual(coverage.suggested, (names[1], names[7], names[8], names[10]))
+        self.assertEqual(len(set(coverage.suggested + coverage.manual) & eligible), 5)
+        self.assertEqual(coverage.interval, (1, 10))
+        self.assertLess(max(g[2] for g in coverage.after), max(g[2] for g in coverage.before))
+        no_room = trajectory.plan_library_coverage(data, baseline, 50)
+        self.assertEqual(no_room.suggested, ())
+
+    def test_camera_and_cloud_share_the_confirmed_up_projection(self):
+        cameras = np.array([[0, 0, 0], [1, 0, 3], [2, 0, 6]])
+        cloud_xyz = np.array([[0, 50, 0], [1, -5, 3], [2, 200, 6], [10, 0, 2]])
+        projected, background = trajectory.top_down_pixels(cameras, cloud_xyz, up=(0, 1, 0))
+        np.testing.assert_allclose(projected, background[:3])
+        path = trajectory.Trajectory(("a", "b", "c"), {}, cameras, np.array([0, 1, 2]), frozenset())
+        empty = trajectory.trajectory_plot(path, up=(0, 1, 0))
+        with_cloud = trajectory.trajectory_plot(path, up=(0, 1, 0), cloud_points=cloud_xyz)
+        self.assertFalse(np.array_equal(empty[80:451], with_cloud[80:451]))
+
+    def test_analysis_distinguishes_zero_unknown_and_fused(self):
+        review_data = trajectory.CameraReview(
+            None, ("manual.png",), frozenset({"positive.png"}), None, None,
+            detection_counts={"positive.png": 4, "zero.png": 0},
+        )
+        data = {frame.name: frame for frame in trajectory.frame_analysis(
+            review_data, ("manual.png",), ("future.png", "zero.png"),
+        )}
+        self.assertEqual(data["zero.png"].yolo_status, "0 detections")
+        self.assertEqual(data["future.png"].yolo_status, "Not recorded")
+        self.assertTrue(data["manual.png"].manual)
+        self.assertNotEqual(data["zero.png"].fused, data["positive.png"].fused)
+
+    def test_between_frame_details_distinguish_skipped_and_unavailable_photos(self):
+        names = ("1.png", "2.png", "3.png", "4.png", "5.png", "6.png", "7.tiff", "8.png")
+        path = trajectory.Trajectory(
+            names, {}, np.zeros((8, 3)), np.array([0, 1, 2, 4, 8, 9, 10, 11], dtype=float),
+            frozenset((names[0], names[1], names[3], names[5], names[6], names[7])),
+        )
+        shown = (names[0], names[3], names[5], names[7], "unknown.png")
+        data = trajectory.CameraReview(path, shown, frozenset(), None, None)
+        frames = trajectory.frame_analysis(data, shown, ())
+        self.assertIsNone(frames[0].previous_gap)
+        self.assertEqual((frames[1].distance, frames[1].previous_gap.distance), (4, 4))
+        self.assertEqual((frames[1].previous_gap.poses, frames[1].previous_gap.usable_photos), (2, 1))
+        self.assertIn("usable", frames[1].previous_gap.availability)
+        self.assertEqual((frames[2].distance, frames[2].previous_gap.distance), (9, 5))
+        self.assertEqual(frames[2].previous_gap.availability, "No local photos")
+        self.assertEqual(frames[3].previous_gap.availability, "No YOLO-compatible local photos")
+        self.assertIsNone(frames[4].previous_gap)
+        with tempfile.TemporaryDirectory() as tmp:
+            camera = trajectory.CameraReport(None, None, (), (), None, frames)
+            html, _ = report.write_report(Path(tmp) / "coverage", (), report.AreaSettings(0.1), camera=camera)
+            page = html.read_text(encoding="utf-8")
+            self.assertIn("4.png → 5.000", page)
+            self.assertIn("1 local / 1 usable", page)
+            self.assertIn("No local photos", page)
+
+    def test_irish_demo_observed_gap(self):
+        if not fusion.DEFAULT_IMAGES_TXT.is_file() or not (fusion.DEFAULT_IMAGE_DIR / "00350.png").is_file():
+            self.skipTest("Irish Demo COLMAP scan is not installed")
+        path = trajectory.Trajectory.from_poses(fusion.read_image_poses(fusion.DEFAULT_IMAGES_TXT), fusion.DEFAULT_IMAGE_DIR)
+        key = ("00350.png", "01607.png")
+        gap = trajectory.camera_gaps(path, [key])[key]
+        self.assertEqual((gap.poses, gap.local_photos, gap.usable_photos), (1256, 0, 0))
+        self.assertAlmostEqual(gap.distance, 46.176, places=3)
+
+    def test_failed_vision_run_is_isolated_and_never_activates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "scan.pcd"
+            intrinsics, poses = root / "cameras.txt", root / "images.txt"
+            frame = "1.png"
+            prior = root / "fusion.json"
+            prior.write_text("unchanged", encoding="utf-8")
+            for path in (source, intrinsics, poses, root / frame):
+                path.touch()
+            data = trajectory.Trajectory((frame,), {}, np.zeros((1, 3)), np.zeros(1), frozenset({frame}))
+            app = trajectory.CameraReview(data, (frame,), frozenset(), root, intrinsics, images_txt=poses)
+            for fail_stage in (1, 2):
+                executed = []
+                loaded = []
+
+                def fake_stage(args, log, on_line):
+                    executed.append(args)
+                    on_line(f"=== {frame} ===")
+                    log.write("fake failure context\n")
+                    if len(executed) == fail_stage:
+                        raise RuntimeError("test failure")
+
+                with self.assertRaisesRegex(RuntimeError, r"(?s)test failure.*pipeline.log"):
+                    vision_run.run_vision(
+                        source, app, (frame,), (frame,), lambda _: None, loaded.append,
+                        root=root / "runs", run_stage=fake_stage,
+                    )
+                self.assertEqual(len(executed), fail_stage)
+                self.assertFalse(loaded)
+                self.assertEqual(prior.read_text(encoding="utf-8"), "unchanged")
+            runs = list((root / "runs").iterdir())
+            self.assertEqual(len(runs), 2)
+            self.assertTrue(all((run / "pipeline.log").is_file() for run in runs))
+
+    def test_completed_vision_run_validates_output_before_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, intrinsics, poses = (root / n for n in ("scan.pcd", "cameras.txt", "images.txt"))
+            frame = "1.png"
+            for path in (source, intrinsics, poses, root / frame):
+                path.touch()
+            data = trajectory.Trajectory((frame,), {}, np.zeros((1, 3)), np.zeros(1), frozenset({frame}))
+            app = trajectory.CameraReview(data, (frame,), frozenset(), root, intrinsics, images_txt=poses)
+
+            def fake_stage(args, log, on_line):
+                if "--images" in args:
+                    self.assertEqual(args[-1], frame)
+                    return
+                self.assertEqual(args[args.index("--images-txt") + 1], str(poses))
+                output = Path(args[args.index("--output-dir") + 1])
+                output.mkdir()
+                for name in ("element.pcd", "element.npy"):
+                    (output / name).touch()
+                (output / "fusion.json").write_text(json.dumps({
+                    "selected_images": [frame], "detection_counts": {frame: 2},
+                    "objects": [{"pcd_path": "element.pcd", "ids_path": "element.npy"}],
+                }), encoding="utf-8")
+
+            validate = lambda path: json.loads(path.read_text(encoding="utf-8"))["manual_images"]
+            path, result = vision_run.run_vision(
+                source, app, (frame,), (frame,), lambda _: None, validate,
+                root=root / "runs", run_stage=fake_stage,
+            )
+            self.assertEqual(result, [frame])
+            self.assertEqual(path.parent.name, "fusion")
+            self.assertTrue((path.parent.parent / "pipeline.log").is_file())
+
+    def test_new_calibration_metadata_and_custom_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            poses = root / "images.txt"
+            poses.write_text("1 1 0 0 0 0 0 0 1 frame one.png\n\n", encoding="utf-8")
+            photo = root / "frame one.png"
+            photo.touch()
+            intrinsics = root / "cameras.txt"
+            intrinsics.write_text("1 SIMPLE_PINHOLE 8 8 4 4 4\n", encoding="utf-8")
+            manifest = root / "fusion.json"
+            payload = {"images": [photo.name], "per_image_points": {}, "selected_images": [photo.name]}
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            custom = trajectory.load_camera_review(root / "custom.pcd", manifest)
+            self.assertIsNone(custom.trajectory)
+            self.assertTrue(any("--images-txt" in note for note in custom.notes))
+            payload.update(images_txt=str(poses), cameras_txt=str(intrinsics), image_dir=str(root))
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            custom = trajectory.load_camera_review(root / "custom.pcd", manifest)
+            self.assertEqual(custom.trajectory.names, (photo.name,))
+            self.assertEqual(custom.trajectory.available, {photo.name})
+            self.assertEqual(custom.manual, (photo.name,))
+            self.assertFalse(custom.fused)
+            self.assertTrue(np.allclose(fusion.read_cameras(intrinsics)[1]["K"],
+                                        [[4, 0, 4], [0, 4, 4], [0, 0, 1]]))
+
+    def test_camera_render_occludes_farther_points_across_chunks(self):
+        points = np.array([[0, 0, 3], [0, 0, 1], [1, 0, 1], [0, 0, -1]], dtype=float)
+        colors = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0], [1, 1, 1]], dtype=float)
+        pose = {"R": np.eye(3), "t": np.zeros(3)}
+        camera = {"K": np.array([[2, 0, 3], [0, 2, 3], [0, 0, 1]]), "height": 8, "width": 8}
+        image, pixels = trajectory.render_camera_cloud(points, colors, pose, camera, chunk_size=1)
+        self.assertEqual(pixels, 2)
+        np.testing.assert_array_equal(image[3, 3], [0, 0, 255])
+        np.testing.assert_array_equal(image[3, 5], [0, 255, 0])
+
+    def test_portable_gallery_links_and_missing_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = "frame&1.png"
+            png = cv2.imencode(".png", np.zeros((8, 8, 3), dtype=np.uint8))[1].tobytes()
+            (root / frame).write_bytes(png)
+            cameras = root / "cameras.txt"
+            cameras.write_text("1 PINHOLE 8 8 4 4 4 4\n", encoding="utf-8")
+            poses = {frame: {"R": np.eye(3), "t": np.zeros(3), "cam_id": 1}}
+            data = trajectory.Trajectory.from_poses(poses, root)
+            review_data = trajectory.CameraReview(data, (frame,), frozenset({frame}), root, cameras)
+            output = root / "area report.html"
+            gallery = trajectory.export_camera_assets(
+                output, review_data, [frame, "missing.png"], None, cloud([[0, 0, 2]]),
+            )
+            view, missing = gallery.views
+            self.assertIsNone(missing.photo)
+            self.assertIn("unavailable", missing.note)
+            for url in (gallery.plot, view.photo, view.cloud):
+                self.assertTrue((root / unquote(url)).is_file())
+            self.assertEqual((root / unquote(view.photo)).read_bytes(), png)
+            rows = [report.ReportRow("V:1", "wall", "vision", 1, report.Measurement(None, "none"), (frame,))]
+            html, csv_path = report.write_report(output, rows, report.AreaSettings(0.1), camera=gallery)
+            page = html.read_text(encoding="utf-8")
+            self.assertIn(f'href="#{view.anchor}">frame&amp;1.png</a>', page)
+            self.assertIn(f'id="{view.anchor}"', page)
+            self.assertIn(view.cloud, page)
+            self.assertIn("Not used in fusion", page)
+            _, baseline = report.write_report(root / "without views", rows, report.AreaSettings(0.1))
+            self.assertEqual(csv_path.read_bytes(), baseline.read_bytes())
+            expected_csv = csv_path.read_bytes()
+            html, no_csv = report.write_report(output, (), report.AreaSettings(0.1), camera=gallery, include_csv=False)
+            self.assertIsNone(no_csv)
+            self.assertEqual(csv_path.read_bytes(), expected_csv)
+            self.assertIn("Per-frame analysis status", html.read_text(encoding="utf-8"))
+
+    def test_reexport_replaces_same_report_assets_and_keeps_others(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = "frame.png"
+            png = cv2.imencode(".png", np.zeros((8, 8, 3), dtype=np.uint8))[1].tobytes()
+            (root / frame).write_bytes(png)
+            cameras = root / "cameras.txt"
+            cameras.write_text("1 PINHOLE 8 8 4 4 4 4\n", encoding="utf-8")
+            poses = {frame: {"R": np.eye(3), "t": np.zeros(3), "cam_id": 1}}
+            data = trajectory.Trajectory.from_poses(poses, root)
+            review_data = trajectory.CameraReview(data, (frame,), frozenset({frame}), root, cameras)
+            output = root / "area_report.html"
+            other = root / "camera_coverage_report.html"
+            rows = [report.ReportRow("V:1", "wall", "vision", 1, report.Measurement(None, "none"), (frame,))]
+
+            first = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
+            report.write_report(output, rows, report.AreaSettings(0.1), camera=first)
+            trajectory.replace_camera_assets(output, first)
+            first_folder = root / trajectory.camera_asset_folder(first)
+            other_gallery = trajectory.export_camera_assets(other, review_data, [frame], None, cloud([[0, 0, 2]]))
+            report.write_report(other, rows, report.AreaSettings(0.1), camera=other_gallery)
+            trajectory.replace_camera_assets(other, other_gallery)
+            other_folder = root / trajectory.camera_asset_folder(other_gallery)
+
+            second = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
+            html, _ = report.write_report(output, rows, report.AreaSettings(0.1), camera=second)
+            trajectory.replace_camera_assets(output, second)
+            second_folder = root / trajectory.camera_asset_folder(second)
+            assets = sorted(path.name for path in trajectory.camera_asset_dirs(output))
+            self.assertEqual(assets, [second_folder.name])
+            self.assertFalse(first_folder.exists())
+            self.assertTrue(second_folder.is_dir())
+            self.assertTrue(other_folder.is_dir())
+            page = html.read_text(encoding="utf-8")
+            self.assertIn(second.plot, page)
+            self.assertTrue((root / unquote(second.plot)).is_file())
+            self.assertTrue((root / unquote(second.views[0].photo)).is_file())
+
+            trajectory.replace_camera_assets(output, None)
+            self.assertFalse(second_folder.exists())
+            self.assertTrue(other_folder.is_dir())
+
+    def test_failed_report_write_keeps_previous_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = "frame.png"
+            png = cv2.imencode(".png", np.zeros((8, 8, 3), dtype=np.uint8))[1].tobytes()
+            (root / frame).write_bytes(png)
+            cameras = root / "cameras.txt"
+            cameras.write_text("1 PINHOLE 8 8 4 4 4 4\n", encoding="utf-8")
+            poses = {frame: {"R": np.eye(3), "t": np.zeros(3), "cam_id": 1}}
+            data = trajectory.Trajectory.from_poses(poses, root)
+            review_data = trajectory.CameraReview(data, (frame,), frozenset({frame}), root, cameras)
+            output = root / "area_report.html"
+            rows = [report.ReportRow("V:1", "wall", "vision", 1, report.Measurement(None, "none"), (frame,))]
+            gallery = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
+            html, _ = report.write_report(output, rows, report.AreaSettings(0.1), camera=gallery)
+            trajectory.replace_camera_assets(output, gallery)
+            previous = html.read_text(encoding="utf-8")
+            previous_folder = root / trajectory.camera_asset_folder(gallery)
+            existing = {folder.name for folder in trajectory.camera_asset_dirs(output)}
+
+            unpublished = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
+            unpublished_folder = root / trajectory.camera_asset_folder(unpublished)
+            self.assertTrue(unpublished_folder.is_dir())
+            with patch.object(report, "write_report", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    try:
+                        report.write_report(output, rows, report.AreaSettings(0.1), camera=unpublished)
+                    except Exception:
+                        trajectory.rollback_camera_assets(output, existing)
+                        raise
+            self.assertEqual(html.read_text(encoding="utf-8"), previous)
+            self.assertTrue(previous_folder.is_dir())
+            self.assertTrue((root / unquote(gallery.plot)).is_file())
+            self.assertFalse(unpublished_folder.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

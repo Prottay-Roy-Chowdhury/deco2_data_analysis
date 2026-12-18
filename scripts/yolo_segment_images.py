@@ -16,8 +16,10 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_IMAGE_DIR = REPO_ROOT / "data" / "Colmap" / "images"
-DEFAULT_WEIGHTS = REPO_ROOT / "deco2_segmentation_yolo11m" / "weights" / "best.pt"
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "yolo_segmentation"
+DEFAULT_WEIGHTS = (
+    REPO_ROOT / "deco2_segmentation_Irish-Demo-(yolo11m-seg-100 epochs)" / "weights" / "best.pt"
+)
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "irish_demo" / "yolo_segmentation"
 
 # Edit this list to process specific images by file name.
 # --images on the command line still overrides this list.
@@ -301,7 +303,7 @@ def resolve_image_list(requested, image_dir):
         if name not in available_set:
             raise RuntimeError(f"Image file not found: {image_dir / name}")
         names.append(name)
-    return names
+    return list(dict.fromkeys(names))
 
 
 def main():
@@ -337,9 +339,12 @@ def main():
     for folder in (masks_dir, polygons_dir, previews_dir):
         folder.mkdir(parents=True, exist_ok=True)
 
+    # A previous manifest must not advertise artifacts being replaced by this run.
+    manifest_path = output_dir / "detections.json"
+    manifest_path.unlink(missing_ok=True)
     manifest = {
-        "weights": str(args.weights),
-        "image_dir": str(args.image_dir),
+        "weights": str(args.weights.resolve()),
+        "image_dir": str(args.image_dir.resolve()),
         "conf": args.conf,
         "iou": args.iou,
         "imgsz": args.imgsz,
@@ -381,7 +386,8 @@ def main():
             mask_rel = f"masks/{inst_stem}.png"
             polygon_rel = f"polygons/{inst_stem}.json"
 
-            cv2.imwrite(str(output_dir / mask_rel), det["mask"])
+            if not cv2.imwrite(str(output_dir / mask_rel), det["mask"]):
+                raise OSError(f"Could not write mask: {mask_rel}")
             polygon_payload = {
                 "image_name": image_name,
                 "instance_id": instance_id,
@@ -417,9 +423,10 @@ def main():
         image_record["preview_path"] = preview_rel
         manifest["images"].append(image_record)
 
-    manifest_path = output_dir / "detections.json"
-    with open(manifest_path, "w", encoding="utf-8") as f:
+    temporary_manifest = manifest_path.with_suffix(".json.tmp")
+    with open(temporary_manifest, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
+    temporary_manifest.replace(manifest_path)
 
     n_det = sum(len(item["detections"]) for item in manifest["images"])
     print(f"\nSaved {n_det} detection(s) for {len(image_names)} image(s)")

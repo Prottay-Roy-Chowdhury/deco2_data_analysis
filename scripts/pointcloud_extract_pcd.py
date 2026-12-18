@@ -14,8 +14,8 @@ DEFAULT_PCD = REPO_ROOT / "data" / "PCD" / "all_raw_points.pcd"
 DEFAULT_IMAGE_DIR = REPO_ROOT / "data" / "Colmap" / "images"
 DEFAULT_CAMERAS_TXT = REPO_ROOT / "data" / "Colmap" / "sparse" / "0" / "cameras.txt"
 DEFAULT_IMAGES_TXT = REPO_ROOT / "data" / "Colmap" / "sparse" / "0" / "images.txt"
-DEFAULT_SEG_DIR = REPO_ROOT / "outputs" / "yolo_segmentation"
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "pointcloud_extract"
+DEFAULT_SEG_DIR = REPO_ROOT / "outputs" / "irish_demo" / "yolo_segmentation"
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "irish_demo" / "pointcloud_extract"
 
 MASK_COLORS = [
     (0, 255, 255),
@@ -51,10 +51,11 @@ def parse_args():
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--save-instances",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
             "Also write one PCD per object after grouping detections whose "
-            "3D point IDs overlap across images"
+            "3D point IDs overlap across images (enabled by default)"
         ),
     )
     parser.add_argument(
@@ -92,7 +93,12 @@ def parse_args():
         action="store_true",
         help="Rasterize saved polygons instead of loading mask PNGs",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.min_views < 1:
+        parser.error("--min-views must be at least 1")
+    if not np.isfinite(args.min_depth) or args.min_depth < 0:
+        parser.error("--min-depth must be nonnegative and finite")
+    return args
 
 
 def read_cameras(cameras_txt):
@@ -106,15 +112,17 @@ def read_cameras(cameras_txt):
             model = parts[1]
             width = int(parts[2])
             height = int(parts[3])
-            fx, fy, cx, cy = map(float, parts[4:8])
-            K = np.array(
-                [
-                    [fx, 0.0, cx],
-                    [0.0, fy, cy],
-                    [0.0, 0.0, 1.0],
-                ],
-                dtype=np.float64,
-            )
+            K = None
+            if model == "PINHOLE":
+                fx, fy, cx, cy = map(float, parts[4:8])
+            elif model == "SIMPLE_PINHOLE":
+                fx, cx, cy = map(float, parts[4:7])
+                fy = fx
+            if model in {"PINHOLE", "SIMPLE_PINHOLE"}:
+                K = np.array(
+                    [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+                    dtype=np.float64,
+                )
             cameras[cam_id] = {
                 "model": model,
                 "width": width,
@@ -143,7 +151,7 @@ def read_image_poses(images_txt):
             i += 1
             continue
 
-        parts = line.split()
+        parts = line.split(maxsplit=9)
         image_id = int(parts[0])
         qw, qx, qy, qz = map(float, parts[1:5])
         tx, ty, tz = map(float, parts[5:8])
@@ -346,7 +354,8 @@ def save_selected_pcd(output_pcd, output_ids, selected_point_ids, selected_xyz, 
         selected_rgb = selected_rgb / 255.0
     object_pcd.colors = o3d.utility.Vector3dVector(selected_rgb)
 
-    o3d.io.write_point_cloud(str(output_pcd), object_pcd)
+    if not o3d.io.write_point_cloud(str(output_pcd), object_pcd):
+        raise OSError(f"Could not write point cloud: {output_pcd}")
     np.save(str(output_ids), selected_point_ids.astype(np.int64))
     print(f"  Saved {len(selected_point_ids)} points -> {output_pcd}")
     return True
@@ -455,6 +464,22 @@ def group_detections_by_id_overlap(records):
     return groups
 
 
+def object_view_support(group, min_views):
+    """Return IDs, support counts and contributing views for a fused object."""
+    group_ids = group["point_ids"]
+    by_view = defaultdict(list)
+    for det in group["detections"]:
+        by_view[det["image"]].append(det["point_ids"])
+    support = np.zeros(len(group_ids), dtype=np.int32)
+    indices = {}
+    for name, view_ids in by_view.items():
+        indices[name] = np.searchsorted(group_ids, np.unique(np.concatenate(view_ids)))
+        support[indices[name]] += 1
+    keep = support >= min_views
+    views = sorted(name for name, idx in indices.items() if keep[idx].any())
+    return group_ids[keep], support[keep], views
+
+
 def view_count_histogram(votes, keep_ids):
     if len(keep_ids) == 0:
         return {}
@@ -493,6 +518,8 @@ def main():
         folders.append(instances_dir)
     for folder in folders:
         folder.mkdir(parents=True, exist_ok=True)
+    fusion_path = output_dir / "fusion.json"
+    fusion_path.unlink(missing_ok=True)
 
     votes_all = np.zeros(len(point_ids), dtype=np.int32)
     votes_by_class = defaultdict(lambda: np.zeros(len(point_ids), dtype=np.int32))
@@ -500,9 +527,13 @@ def main():
     image_counts_by_class = defaultdict(dict)
     instance_records = []
     processed_images = []
+    seen_images = set()
 
     for image_record in manifest["images"]:
         image_name = image_record["image_name"]
+        if image_name in seen_images:
+            continue
+        seen_images.add(image_name)
         detections = [
             det
             for det in image_record.get("detections", [])
@@ -517,10 +548,17 @@ def main():
 
         pose = poses[image_name]
         camera = cameras[pose["cam_id"]]
+        if camera["K"] is None:
+            raise ValueError(f"{image_name}: unsupported COLMAP camera model {camera['model']}; use undistorted images")
         image_path = image_dir / image_name
         image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
         if image is None:
             raise RuntimeError(f"Could not read image: {image_path}")
+        expected_size = (camera["height"], camera["width"])
+        if image.shape[:2] != expected_size or (
+            int(image_record["height"]), int(image_record["width"])
+        ) != expected_size:
+            raise ValueError(f"{image_name}: image and mask dimensions must match COLMAP calibration")
 
         print(f"\n=== {image_name} ===")
         projection = project_points(
@@ -651,24 +689,29 @@ def main():
     object_index = defaultdict(int)
     print(f"\n=== Object groups from overlapping IDs: {len(object_groups)} ===")
     for group in object_groups:
-        obj_ids, obj_xyz, obj_rgb = extract_by_ids(group["point_ids"], points_world, colors)
+        obj_ids, support, views_in_group = object_view_support(group, args.min_views)
+        obj_ids, obj_xyz, obj_rgb = extract_by_ids(obj_ids, points_world, colors)
+        if not len(obj_ids):
+            continue
         object_index[group["class"]] += 1
         obj_name = f"{safe_name(group['class'])}_{object_index[group['class']]:02d}"
+        files = {}
         if args.save_instances:
-            save_selected_pcd(
-                instances_dir / f"{obj_name}.pcd",
-                instances_dir / f"{obj_name}_ids.npy",
-                obj_ids,
-                obj_xyz,
-                obj_rgb,
-            )
-        views_in_group = group["images"]
+            pcd_path = instances_dir / f"{obj_name}.pcd"
+            ids_path = instances_dir / f"{obj_name}_ids.npy"
+            save_selected_pcd(pcd_path, ids_path, obj_ids, obj_xyz, obj_rgb)
+            files = {
+                "pcd_path": pcd_path.relative_to(output_dir).as_posix(),
+                "ids_path": ids_path.relative_to(output_dir).as_posix(),
+            }
         object_summaries.append(
             {
                 "name": obj_name,
                 "class": group["class"],
                 "unique_points": len(obj_ids),
                 "images": views_in_group,
+                "view_counts": view_count_histogram(support, np.arange(len(support))),
+                **files,
                 "detections": [
                     {
                         "image": rec["image"],
@@ -686,11 +729,26 @@ def main():
             f"{len(views_in_group)} image(s), {len(group['detections'])} detection(s)"
         )
 
+    fused_images = {
+        rec["image"] for rec in instance_records
+        if np.any(votes_all[rec["point_ids"]] >= args.min_views)
+    }
     fusion = {
-        "seg_dir": str(args.seg_dir),
-        "pcd": str(args.pcd),
+        "version": 2,
+        "seg_dir": str(args.seg_dir.resolve()),
+        "pcd": str(args.pcd.resolve()),
+        "weights": manifest.get("weights"),
+        "class_names": manifest.get("class_names", {}),
+        "image_dir": str(image_dir.resolve()),
+        "images_txt": str(args.images_txt.resolve()),
+        "cameras_txt": str(args.cameras_txt.resolve()),
+        "min_depth": args.min_depth,
+        "selected_images": list(dict.fromkeys(record["image_name"] for record in manifest["images"])),
+        "detection_counts": {record["image_name"]: len(record.get("detections", []))
+                             for record in manifest["images"]},
         "min_views": args.min_views,
         "images": processed_images,
+        "fused_images": [name for name in processed_images if name in fused_images],
         "fused_points": len(fused_ids),
         "fused_overlap_2plus": (
             int(np.count_nonzero(votes_all[fused_ids] >= 2)) if len(fused_ids) else 0
@@ -699,11 +757,6 @@ def main():
         "classes": class_fusion,
         "objects": object_summaries,
     }
-    fusion_path = output_dir / "fusion.json"
-    with open(fusion_path, "w", encoding="utf-8") as f:
-        json.dump(fusion, f, indent=2)
-    print(f"Saved fusion: {fusion_path}")
-
     summary_path = output_dir / "summary.txt"
     with open(summary_path, "w", encoding="utf-8") as f:
         f.write(f"seg_dir={args.seg_dir}\n")
@@ -729,6 +782,11 @@ def main():
                 f"unique={obj['unique_points']}\timages={','.join(obj['images'])}\n"
             )
     print(f"Saved summary: {summary_path}")
+    temporary_fusion = fusion_path.with_suffix(".json.tmp")
+    with open(temporary_fusion, "w", encoding="utf-8") as f:
+        json.dump(fusion, f, indent=2)
+    temporary_fusion.replace(fusion_path)
+    print(f"Saved fusion: {fusion_path}")
     print(f"Done. Outputs in {output_dir}")
 
 
