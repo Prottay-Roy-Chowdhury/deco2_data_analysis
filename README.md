@@ -165,11 +165,17 @@ area_report/
     0001_cloud.png
 ```
 
-The HTML leads with class totals. When only one method is included, that sum is the overall observed area. When vision and geometry are both included, each class is shown side by side and the two methods are not added together. Each class has one screenshot of its points on a faint copy of the other included elements. `included.pcd` is those included elements painted by class. Geometry uses a darker shade of the same class color. It is not the full source scan, and it is not one file per element. The full element table stays collapsed in the page.
+The HTML leads with class totals. When only one method is included, that sum is the overall observed area. When vision and geometry are both included, each class is shown side by side and the two methods are not added together.
 
-Zip that folder. On another computer, unzip it and open `report.html`. The image links stay inside `assets/`. **Export camera folder** on the Trajectory tab writes the same kind of directory without area rows, a CSV, class screenshots, or `included.pcd`.
+![Class comparison of vision and geometry areas](docs/screenshots/report_classes.png)
 
-![Exported HTML report with method subtotals and element rows](docs/screenshots/report.png)
+Each class has one screenshot of its points on a faint copy of the other included elements. `included.pcd` is those included elements painted by class. Geometry uses a darker shade of the same class color. It is not the full source scan, and it is not one file per element. The full element table stays collapsed in the page.
+
+![Included elements colored by class, vision beside geometry](docs/screenshots/report_included.png)
+
+Zip that folder. On another computer, unzip it and open `report.html` in a browser. The image links stay inside `assets/`. **Export camera folder** on the Trajectory tab writes the same kind of directory without area rows, a CSV, class screenshots, or `included.pcd`.
+
+Google Drive stores the folder but does not open it as a working page. Its preview does not load the sibling files in `assets/`. Upload the whole `area_report` folder, or a zip of it. Download and unzip it, then open `report.html` from that local folder. Google Drive for Desktop works the same way: open `report.html` from the synced folder on disk.
 
 ### 7. Preview Gaussians
 
