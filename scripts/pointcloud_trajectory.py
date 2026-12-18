@@ -6,8 +6,7 @@ import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import mkdtemp
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 import cv2
 import numpy as np
@@ -542,26 +541,22 @@ def _write_png(path, image):
     path.write_bytes(encoded.tobytes())
 
 
+ASSET_DIR = "assets"
+
+
 def export_camera_assets(destination, review, manual, coverage, cloud, *, up=None, contributing=()):
-    """Build portable HTML assets. A bad frame does not block the area report."""
+    """Write camera images into assets/ beside the HTML file."""
     destination = Path(destination)
     chosen = set(manual) | set(contributing)
     suggested = set(coverage.suggested) if coverage else set()
     chosen.update(suggested)
     trajectory = review.trajectory
     notes = list(review.notes)
-    folder = None
+    folder = destination.parent / ASSET_DIR
 
     def asset(filename):
-        nonlocal folder
-        if folder is None:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            # Unique versions keep earlier HTML exports valid until a new
-            # report is successfully published. replace_camera_assets then
-            # removes the previous folders for this same report name.
-            folder = Path(mkdtemp(prefix=f"{destination.with_suffix('.html').stem}_assets_", dir=destination.parent))
-        p = folder / filename
-        return p, quote(f"{folder.name}/{filename}", safe="/")
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / filename, quote(f"{ASSET_DIR}/{filename}", safe="/")
 
     plot = None
     if trajectory is not None:
@@ -630,44 +625,3 @@ def export_camera_assets(destination, review, manual, coverage, cloud, *, up=Non
     )
 
 
-def camera_asset_dirs(destination):
-    """Sibling asset folders that belong to this HTML report name."""
-    html = Path(destination).with_suffix(".html")
-    prefix = f"{html.stem}_assets_"
-    parent = html.parent
-    if not parent.is_dir():
-        return ()
-    return tuple(
-        path for path in parent.iterdir()
-        if path.is_dir() and path.name.startswith(prefix)
-    )
-
-
-def camera_asset_folder(camera):
-    """Folder name referenced by a CameraReport, if any assets were written."""
-    if camera is None:
-        return None
-    urls = [camera.plot] if camera.plot else []
-    for view in camera.views:
-        urls.extend(url for url in (view.photo, view.cloud) if url)
-    for url in urls:
-        folder = unquote(url).replace("\\", "/").split("/", 1)[0]
-        if folder:
-            return folder
-    return None
-
-
-def replace_camera_assets(destination, camera=None):
-    """After HTML is published, delete older sibling asset folders for this report."""
-    keep = camera_asset_folder(camera)
-    for path in camera_asset_dirs(destination):
-        if path.name != keep:
-            shutil.rmtree(path)
-
-
-def rollback_camera_assets(destination, existing):
-    """Delete asset folders created by a failed export, leaving earlier ones intact."""
-    keep = set(existing)
-    for path in camera_asset_dirs(destination):
-        if path.name not in keep:
-            shutil.rmtree(path)

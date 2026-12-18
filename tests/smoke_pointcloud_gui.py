@@ -189,15 +189,21 @@ def main():
         output = output_dir / "camera_coverage_smoke.html"
         review.export_to(output)
         wait(app, lambda: not review.busy, "exporting table")
-        with output.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as file:
+        pack = output.with_suffix("")
+        html = pack / "report.html"
+        with (pack / "report.csv").open(encoding="utf-8-sig", newline="") as file:
             rows = list(csv.DictReader(file))
         assert {row["method"] for row in rows} == {"vision", "geometry"}, review.status.text
         assert {row["units"] for row in rows} == {"native units²"}
         assert {row["area_mode"] for row in rows} == {"Fast"}
-        page = output.read_text(encoding="utf-8")
+        page = html.read_text(encoding="utf-8")
         images = re.findall(r'<img\b[^>]*\bsrc="([^"]+)"', page)
-        assert len(images) == 9, review.status.text
-        assert all((output.parent / unquote(url)).is_file() for url in images)
+        assert "assets/overview.png" in images, review.status.text
+        assert any("class_vision_windows.png" in url for url in images), images
+        assert any("class_geometry_wall.png" in url for url in images), images
+        assert (pack / "included.pcd").is_file()
+        assert "Class comparison" in page and "Overall observed area" not in page
+        assert all((html.parent / unquote(url)).is_file() for url in images)
         assert "03783.png" in page and "Suggested · Not used in fusion" in page
         assert "Per-frame analysis status" in page and "4 planned" in page
         assert 'href="#camera-' in page

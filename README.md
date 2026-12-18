@@ -38,9 +38,9 @@ A normal launch of the default scan reopens the last fusion that loaded successf
 
 ### 1. Review the loaded fusion
 
-The **Review** tab lists vision elements. Toggle **Source / working**, **Vision**, and **Geometry / clusters**. Select a row, or Ctrl+click a visible point. **Isolate selection** hides the other elements. **Include selected element in report**, **Include listed**, and **Exclude all** choose report rows. Layer visibility does not change report inclusion.
+The **Review** tab lists the current elements. Toggle **Source / working**, **Vision**, and **Geometry / clusters**. Select a row, or Ctrl+click a visible point. **Isolate selection** hides the other elements. **Include selected element in report**, **Include listed**, and **Exclude all** choose report rows. Layer visibility does not change report inclusion.
 
-![Review tab with fused vision elements](docs/screenshots/review.png)
+![Review tab listing geometry proposals along the Irish Demo corridor](docs/screenshots/review.png)
 
 ### 2. Choose camera frames
 
@@ -52,17 +52,17 @@ The app starts with about one view per 50 usable photos. Change **Usable photos 
 
 Prefer frames that show a whole element, stand farther from the wall, face an elevation, and are spaced along the walk. Neighboring frames such as `03522.png` and `03523.png` repeat the same facade.
 
-![Trajectory tab with the camera path and frame list](docs/screenshots/trajectory.png)
+![Trajectory tab with the camera path beside the corridor scan](docs/screenshots/trajectory.png)
 
 ### 3. Run segmentation and fusion
 
-Click **Run segmentation + fusion**. Opening the GUI does not run inference. Progress appears in the status bar. Each attempt is saved under `outputs/irish_demo/vision_runs/run_<id>/` with a `pipeline.log`.
+Click **Run segmentation + fusion**. Opening the GUI does not run inference. Progress appears in the status bar. The attempt is written to `outputs/irish_demo/vision_runs/run_<id>/` with a `pipeline.log`.
 
 Vision fusion uses the current working cloud. If that cloud is still the loaded source, fusion reads the original PCD. If you downsampled, cropped, or otherwise edited the working cloud, the GUI first writes a new file under `outputs/irish_demo/working_clouds/` and fuses that snapshot. A successful edited run then switches the active source to the snapshot. The original scan is not overwritten.
 
-A successful run replaces the vision layer. For the default unedited scan, it also becomes the fusion that the next launch opens. Geometry stays as it is. A failed run, or a run with no reviewable elements, leaves the current vision layer, source, and working cloud in place.
+A successful run replaces the vision layer and deletes earlier GUI run folders, including failed attempts. Only that latest successful run remains. It also deletes earlier automatic working-cloud snapshots. A cloud saved with **Save working cloud as...** is left in place. For the default unedited scan, the new run becomes the fusion that the next launch opens. Geometry stays as it is. A failed run, or a run with no reviewable elements, leaves the current vision layer, source, and working cloud in place, and keeps the previous successful run.
 
-**Load fusion.json** opens an older run. **Export YOLO list** writes the selected frames for a separate segmentation command.
+**Load fusion.json** opens a fusion manifest you still have. **Export YOLO list** writes the selected frames for a separate segmentation command.
 
 ### 4. Crop detached points
 
@@ -82,7 +82,7 @@ The same tab can downsample, remove statistical outliers, or split the working c
 
 **Save working cloud as...** writes the current working cloud to a new PCD and switches the GUI to that file. The original source file is not overwritten. **Reset working cloud** then restores the saved file. Reopen the original scan to go back to it.
 
-![Processing tab for cleanup and structure proposals](docs/screenshots/processing.png)
+![Processing tab after structure proposals on the corridor scan](docs/screenshots/processing.png)
 
 Geometry proposals are walls, floors, ceilings, and beam candidates. They are review labels, not verified building components. Unclassified points are hidden and excluded by default.
 
@@ -141,15 +141,35 @@ flowchart TD
 
 ### 6. Measure and export areas
 
-Open **Area report**. Choose **Fast** or **Detailed**, set the maximum triangle edge, and set meters per cloud unit only when the scan scale is known (`1` for meters, `0.001` for millimeters, `0` when unknown). Click **Calculate areas**, then **Export HTML + CSV**.
+Open **Area report**. Choose **Fast** or **Detailed**, set the maximum triangle edge, and set meters per cloud unit only when the scan scale is known (`1` for meters, `0.001` for millimeters, `0` when unknown). **Calculate areas** fills the table. **Export report folder** writes the folder below and measures any included element that is not already calculated at the current settings.
 
-![Area report controls](docs/screenshots/area.png)
+![Area report with measured ceiling, wall, and floor rows](docs/screenshots/area.png)
 
 Both modes use planar triangulation for nearly flat surfaces and 3D ball pivoting for curved surfaces. **Detailed** uses the consolidated samples. **Fast** thins only enough to stay within 60,000 planar or 24,000 non-planar samples, and it does not increase the edge limit. If Fast still cannot measure an element, try Detailed or split the element. Areas describe observed surfaces. They do not fill hidden surfaces. Subtotals stay separate by method.
 
 Hover a status cell for the estimator and any thinning note. Recalculation reuses unchanged measurements at the same settings.
 
-Keep **Include trajectory and camera views in HTML** enabled when the report should link area rows to frames. Keep the sibling `*_assets_*` folder with any HTML you still want to open. Re-exporting the same HTML name replaces that folder. **Export camera analysis** on the Trajectory tab exports the camera report without calculating areas.
+Keep **Include trajectory and camera views in HTML** enabled when the report should link area rows to frames. **Export report folder** writes one directory and replaces that same directory on the next export:
+
+```text
+area_report/
+  report.html
+  report.csv
+  included.pcd
+  assets/
+    overview.png
+    class_vision_walls.png
+    class_geometry_wall.png
+    trajectory.png
+    0001_photo.png
+    0001_cloud.png
+```
+
+The HTML leads with class totals. When only one method is included, that sum is the overall observed area. When vision and geometry are both included, each class is shown side by side and the two methods are not added together. Each class has one screenshot of its points on a faint copy of the other included elements. `included.pcd` is those included elements painted by class. Geometry uses a darker shade of the same class color. It is not the full source scan, and it is not one file per element. The full element table stays collapsed in the page.
+
+Zip that folder. On another computer, unzip it and open `report.html`. The image links stay inside `assets/`. **Export camera folder** on the Trajectory tab writes the same kind of directory without area rows, a CSV, class screenshots, or `included.pcd`.
+
+![Exported HTML report with method subtotals and element rows](docs/screenshots/report.png)
 
 ### 7. Preview Gaussians
 
@@ -159,7 +179,9 @@ On **Crop box**, click **Preview Gaussians** after cropping outliers. The previe
 vision\Scripts\python.exe scripts\pointcloud_splats.py --view
 ```
 
-That writes `outputs/irish_demo/splats/scene.ply`, `scene.json`, and `index.html`, then opens a local viewer. `--downsampled` uses `data/PCD/all_downsampled_points.pcd` and writes `outputs/irish_demo/splats_downsampled/`. Close the Python process to stop the server.
+That writes `outputs/irish_demo/splats/scene.ply`, `scene.json`, and `index.html`, then opens a local viewer. `--downsampled` uses `data/PCD/all_downsampled_points.pcd` and writes `outputs/irish_demo/splats_downsampled/`. Close the Python process to stop the server. The next preview replaces the same `splats/` folder.
+
+![Gaussian preview initialized from the scan](docs/screenshots/splats.png)
 
 ## What the next launch restores
 
@@ -251,8 +273,9 @@ scripts/pointcloud_trajectory.py
 scripts/pointcloud_splats.py
 docs/screenshots/                    # workflow images in this README
 outputs/irish_demo/last_fusion.json  # last fusion opened by the GUI
-outputs/irish_demo/vision_runs/      # one folder per GUI run
-outputs/irish_demo/working_clouds/   # working-cloud snapshots used by vision
+outputs/irish_demo/vision_runs/      # latest successful GUI run
+outputs/irish_demo/working_clouds/   # latest automatic working-cloud snapshot
+outputs/irish_demo/reports/          # one folder per exported report
 ```
 
 ## Verification
@@ -267,7 +290,7 @@ The smoke test needs the local scan and the original Irish Demo vision output. I
 To compare area runtime on a saved run:
 
 ```bat
-vision\Scripts\python.exe -B tests\benchmark_pointcloud_area.py --fusion outputs\irish_demo\vision_runs\run_mc8kwrtc\fusion\fusion.json --element wooden_floor_03 --element windows_02
+vision\Scripts\python.exe -B tests\benchmark_pointcloud_area.py --fusion outputs\irish_demo\pointcloud_extract\fusion.json --element wooden_floor_03 --element windows_02
 ```
 
 In one local run at a maximum edge of 0.18 cloud units:

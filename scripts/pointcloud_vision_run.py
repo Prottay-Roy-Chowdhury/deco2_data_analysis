@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,26 @@ from yolo_segment_images import DEFAULT_WEIGHTS
 
 
 RUN_ROOT = REPO_ROOT / "outputs" / "irish_demo" / "vision_runs"
+
+
+def prune_vision_runs(keep, root=RUN_ROOT):
+    """Keep one successful run folder and delete the other run directories."""
+    keep_run = Path(keep).resolve()
+    if keep_run.name == "fusion.json":
+        keep_run = keep_run.parent.parent
+    root = Path(root).resolve()
+    inside = os.path.normcase(str(keep_run.parent)) == os.path.normcase(str(root))
+    if not root.is_dir() or not inside:
+        return ()
+    removed = []
+    kept = os.path.normcase(str(keep_run))
+    for path in list(root.iterdir()):
+        if not path.is_dir() or os.path.normcase(str(path.resolve())) == kept:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not path.exists():
+            removed.append(path)
+    return tuple(removed)
 
 
 def stream_stage(args, log, on_line):
@@ -101,4 +122,5 @@ def run_vision(source, review, frames, manual, progress, validate, *, root=RUN_R
             result = validate(manifest_path)
     except Exception as exc:
         raise RuntimeError(f"{stage} failed: {exc}\nRun log: {log_path}") from exc
+    prune_vision_runs(manifest_path, root)
     return manifest_path, result

@@ -328,6 +328,74 @@ class AreaTests(unittest.TestCase):
             self.assertEqual(data[0]["area_mode"], "Fast")
             self.assertEqual(data[-1]["observed_area"], "")
             self.assertEqual(data[-1]["status"], "unmeasurable")
+            self.assertIn("Class comparison", page)
+            self.assertIn("<th>vision area</th>", page)
+            self.assertIn("<th>geometry area</th>", page)
+            self.assertNotIn("Overall observed area", page)
+            self.assertNotIn(">8<", page)
+
+    def _gallery_page(self, elements, rows):
+        hold = tempfile.TemporaryDirectory()
+        self.addCleanup(hold.cleanup)
+        root = Path(hold.name)
+        html_path = root / "report.html"
+        gallery = report.export_element_assets(
+            html_path, elements, rows, up=(0, 0, 1), units="native units²",
+        )
+        html, _ = report.write_report(html_path, rows, report.AreaSettings(0.1), gallery=gallery)
+        return root, gallery, html.read_text(encoding="utf-8")
+
+    def test_single_method_report_states_the_overall_area(self):
+        points = sheet(np.linspace(0, 1, 8), np.linspace(0, 1, 8), 0)
+        rows = [
+            report.ReportRow("V:1", "wooden floor", "vision", len(points), report.Measurement(3.5, "test")),
+            report.ReportRow("V:2", "wooden floor", "vision", len(points), report.Measurement(None, "none", "sparse")),
+        ]
+        elements = [
+            review.Element("V:1", "wooden floor", "vision", cloud(points)),
+            review.Element("V:2", "wooden floor", "vision", cloud(points + (2, 0, 0))),
+        ]
+        root, gallery, page = self._gallery_page(elements, rows)
+        self.assertEqual(gallery.shots[0].image, "assets/class_vision_wooden_floor.png")
+        self.assertIn("Overall observed area", page)
+        self.assertIn("<strong>3.5</strong>", page)
+        self.assertIn("1 of 2", page)
+        self.assertNotIn("Class comparison", page)
+        self.assertIn("assets/overview.png", page)
+        self.assertIn('href="included.pcd"', page)
+        self.assertTrue((root / "included.pcd").is_file())
+        loaded = o3d.io.read_point_cloud(str(root / "included.pcd"))
+        self.assertEqual(len(loaded.points), len(points) * 2)
+        image = cv2.imdecode(np.frombuffer((root / "assets" / "overview.png").read_bytes(), np.uint8), cv2.IMREAD_COLOR)
+        painted = np.rint(np.array(report.class_color("wooden floor", "vision")[::-1]) * 255).astype(np.uint8)
+        self.assertGreater(int(np.count_nonzero(np.all(image == painted, axis=2))), 0)
+
+    def test_two_methods_keep_separate_class_pictures_and_colors(self):
+        floor = sheet(np.linspace(0, 1, 6), np.linspace(0, 1, 6), 0)
+        wall = sheet(np.linspace(0, 1, 6), np.linspace(0, 1, 6), 0, axis=0)
+        rows = [
+            report.ReportRow("V:1", "wall", "vision", len(wall), report.Measurement(5.5, "test")),
+            report.ReportRow("G:1", "wall", "geometry", len(wall), report.Measurement(2.5, "test")),
+            report.ReportRow("G:2", "ceiling", "geometry", len(floor), report.Measurement(None, "none", "sparse")),
+        ]
+        elements = [
+            review.Element("V:1", "wall", "vision", cloud(wall)),
+            review.Element("G:1", "wall", "geometry", cloud(wall + (0, 0, 0.2))),
+            review.Element("G:2", "ceiling", "geometry", cloud(floor + (0, 0, 1))),
+        ]
+        root, gallery, page = self._gallery_page(elements, rows)
+        self.assertEqual(
+            {Path(shot.image).name for shot in gallery.shots},
+            {"class_vision_wall.png", "class_geometry_wall.png", "class_geometry_ceiling.png"},
+        )
+        self.assertIn("class_geometry_wall.png", page)
+        self.assertNotIn("Overall observed area", page)
+        loaded = o3d.io.read_point_cloud(str(root / "included.pcd"))
+        colors = np.asarray(loaded.colors)
+        self.assertEqual(len(loaded.points), len(wall) * 2 + len(floor))
+        self.assertGreater(colors[:len(wall)].mean(), colors[len(wall):len(wall) * 2].mean())
+        self.assertEqual(report.class_color("wall", "vision"), report.class_color("wall", "vision"))
+        self.assertGreater(sum(report.class_color("wall", "vision")), sum(report.class_color("wall", "geometry")))
 
 
 class ViewportTests(unittest.TestCase):
@@ -538,6 +606,54 @@ class TrajectoryTests(unittest.TestCase):
             self.assertEqual(path.parent.name, "fusion")
             self.assertTrue((path.parent.parent / "pipeline.log").is_file())
 
+    def test_successful_run_removes_earlier_run_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, intrinsics, poses = (root / n for n in ("scan.pcd", "cameras.txt", "images.txt"))
+            frame = "1.png"
+            for path in (source, intrinsics, poses, root / frame):
+                path.touch()
+            data = trajectory.Trajectory((frame,), {}, np.zeros((1, 3)), np.zeros(1), frozenset({frame}))
+            app = trajectory.CameraReview(data, (frame,), frozenset(), root, intrinsics, images_txt=poses)
+            runs = root / "runs"
+            for name in ("run_old", "run_failed"):
+                folder = runs / name
+                folder.mkdir(parents=True)
+                (folder / "pipeline.log").write_text(name, encoding="utf-8")
+
+            def fake_stage(args, log, on_line):
+                if "--images" in args:
+                    return
+                output = Path(args[args.index("--output-dir") + 1])
+                output.mkdir()
+                for name in ("element.pcd", "element.npy"):
+                    (output / name).touch()
+                (output / "fusion.json").write_text(json.dumps({
+                    "selected_images": [frame], "detection_counts": {frame: 1},
+                    "objects": [{"pcd_path": "element.pcd", "ids_path": "element.npy"}],
+                }), encoding="utf-8")
+
+            path, _ = vision_run.run_vision(
+                source, app, (frame,), (), lambda _: None, lambda manifest: manifest,
+                root=runs, run_stage=fake_stage,
+            )
+            self.assertEqual([item.name for item in runs.iterdir()], [path.parent.parent.name])
+            self.assertTrue((path.parent.parent / "pipeline.log").is_file())
+
+    def test_prune_working_snapshots_keeps_named_saves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            current = folder / "all_raw_points_20261218_155803_123456.pcd"
+            older = folder / "all_raw_points_20261218_140000_000001.pcd"
+            saved = folder / "all_raw_points_working.pcd"
+            for path in (current, older, saved):
+                path.write_bytes(b"pcd")
+            removed = review.prune_working_snapshots(current, folder)
+            self.assertEqual(removed, (older,))
+            self.assertTrue(current.is_file())
+            self.assertTrue(saved.is_file())
+            self.assertFalse(older.exists())
+
     def test_new_calibration_metadata_and_custom_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -641,7 +757,16 @@ class TrajectoryTests(unittest.TestCase):
             self.assertEqual(csv_path.read_bytes(), expected_csv)
             self.assertIn("Per-frame analysis status", html.read_text(encoding="utf-8"))
 
-    def test_reexport_replaces_same_report_assets_and_keeps_others(self):
+    def _fill_pack(self, staging, review_data, rows, marker):
+        html = staging / "report.html"
+        gallery = trajectory.export_camera_assets(
+            html, review_data, ["frame.png"], None, cloud([[0, 0, 2]]),
+        )
+        report.write_report(html, rows, report.AreaSettings(0.1), camera=gallery)
+        (staging / "marker.txt").write_text(marker, encoding="utf-8")
+        return gallery
+
+    def test_publish_replaces_one_pack_and_keeps_the_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frame = "frame.png"
@@ -652,38 +777,25 @@ class TrajectoryTests(unittest.TestCase):
             poses = {frame: {"R": np.eye(3), "t": np.zeros(3), "cam_id": 1}}
             data = trajectory.Trajectory.from_poses(poses, root)
             review_data = trajectory.CameraReview(data, (frame,), frozenset({frame}), root, cameras)
-            output = root / "area_report.html"
-            other = root / "camera_coverage_report.html"
             rows = [report.ReportRow("V:1", "wall", "vision", 1, report.Measurement(None, "none"), (frame,))]
+            pack = root / "area_report"
+            other = root / "camera_report"
 
-            first = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
-            report.write_report(output, rows, report.AreaSettings(0.1), camera=first)
-            trajectory.replace_camera_assets(output, first)
-            first_folder = root / trajectory.camera_asset_folder(first)
-            other_gallery = trajectory.export_camera_assets(other, review_data, [frame], None, cloud([[0, 0, 2]]))
-            report.write_report(other, rows, report.AreaSettings(0.1), camera=other_gallery)
-            trajectory.replace_camera_assets(other, other_gallery)
-            other_folder = root / trajectory.camera_asset_folder(other_gallery)
+            report.publish_report_directory(pack, lambda staging: self._fill_pack(staging, review_data, rows, "first"))
+            report.publish_report_directory(other, lambda staging: self._fill_pack(staging, review_data, rows, "other"))
+            report.publish_report_directory(pack, lambda staging: self._fill_pack(staging, review_data, rows, "second"))
 
-            second = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
-            html, _ = report.write_report(output, rows, report.AreaSettings(0.1), camera=second)
-            trajectory.replace_camera_assets(output, second)
-            second_folder = root / trajectory.camera_asset_folder(second)
-            assets = sorted(path.name for path in trajectory.camera_asset_dirs(output))
-            self.assertEqual(assets, [second_folder.name])
-            self.assertFalse(first_folder.exists())
-            self.assertTrue(second_folder.is_dir())
-            self.assertTrue(other_folder.is_dir())
-            page = html.read_text(encoding="utf-8")
-            self.assertIn(second.plot, page)
-            self.assertTrue((root / unquote(second.plot)).is_file())
-            self.assertTrue((root / unquote(second.views[0].photo)).is_file())
+            self.assertEqual((pack / "marker.txt").read_text(encoding="utf-8"), "second")
+            self.assertEqual((other / "marker.txt").read_text(encoding="utf-8"), "other")
+            page = (pack / "report.html").read_text(encoding="utf-8")
+            self.assertIn("assets/trajectory.png", page)
+            self.assertTrue((pack / "report.csv").is_file())
+            self.assertTrue((pack / "assets" / "trajectory.png").is_file())
+            self.assertTrue((other / "assets" / "trajectory.png").is_file())
+            self.assertFalse(any("assets_" in path.name for path in root.iterdir()))
+            self.assertEqual(report.report_pack_path(root / "area_report.html"), pack)
 
-            trajectory.replace_camera_assets(output, None)
-            self.assertFalse(second_folder.exists())
-            self.assertTrue(other_folder.is_dir())
-
-    def test_failed_report_write_keeps_previous_assets(self):
+    def test_failed_publish_keeps_the_previous_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             frame = "frame.png"
@@ -694,29 +806,20 @@ class TrajectoryTests(unittest.TestCase):
             poses = {frame: {"R": np.eye(3), "t": np.zeros(3), "cam_id": 1}}
             data = trajectory.Trajectory.from_poses(poses, root)
             review_data = trajectory.CameraReview(data, (frame,), frozenset({frame}), root, cameras)
-            output = root / "area_report.html"
             rows = [report.ReportRow("V:1", "wall", "vision", 1, report.Measurement(None, "none"), (frame,))]
-            gallery = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
-            html, _ = report.write_report(output, rows, report.AreaSettings(0.1), camera=gallery)
-            trajectory.replace_camera_assets(output, gallery)
-            previous = html.read_text(encoding="utf-8")
-            previous_folder = root / trajectory.camera_asset_folder(gallery)
-            existing = {folder.name for folder in trajectory.camera_asset_dirs(output)}
+            pack = root / "area_report"
+            report.publish_report_directory(pack, lambda staging: self._fill_pack(staging, review_data, rows, "kept"))
+            previous = (pack / "report.html").read_text(encoding="utf-8")
 
-            unpublished = trajectory.export_camera_assets(output, review_data, [frame], None, cloud([[0, 0, 2]]))
-            unpublished_folder = root / trajectory.camera_asset_folder(unpublished)
-            self.assertTrue(unpublished_folder.is_dir())
-            with patch.object(report, "write_report", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    try:
-                        report.write_report(output, rows, report.AreaSettings(0.1), camera=unpublished)
-                    except Exception:
-                        trajectory.rollback_camera_assets(output, existing)
-                        raise
-            self.assertEqual(html.read_text(encoding="utf-8"), previous)
-            self.assertTrue(previous_folder.is_dir())
-            self.assertTrue((root / unquote(gallery.plot)).is_file())
-            self.assertFalse(unpublished_folder.exists())
+            def fail(staging):
+                (staging / "report.html").write_text("replacement", encoding="utf-8")
+                raise OSError("disk full")
+
+            with self.assertRaises(OSError):
+                report.publish_report_directory(pack, fail)
+            self.assertEqual((pack / "report.html").read_text(encoding="utf-8"), previous)
+            self.assertTrue((pack / "assets" / "trajectory.png").is_file())
+            self.assertFalse(any(path.name.startswith(".area_report") for path in root.iterdir()))
 
 
 class WorkingCloudSaveTests(unittest.TestCase):

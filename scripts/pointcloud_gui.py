@@ -23,12 +23,20 @@ from pointcloud_geometry import (
     manual_up,
     segment_structure,
 )
-from pointcloud_report import AREA_MODES, AreaSettings, ReportRow, estimate_area, write_report
+from pointcloud_report import (
+    AREA_MODES,
+    AreaSettings,
+    ReportRow,
+    estimate_area,
+    export_element_assets,
+    publish_report_directory,
+    report_pack_path,
+    write_report,
+)
 from pointcloud_splats import OUTPUT as SPLAT_OUTPUT
 from pointcloud_splats import convert_loaded, crop_path_for, start_preview
 from pointcloud_trajectory import (
     CameraReview,
-    camera_asset_dirs,
     camera_gaps,
     export_camera_assets,
     frame_analysis,
@@ -38,8 +46,6 @@ from pointcloud_trajectory import (
     resolve_colmap_model_file,
     plan_coverage,
     plan_library_coverage,
-    replace_camera_assets,
-    rollback_camera_assets,
     sample_map_cloud,
     trajectory_plot,
     yolo_command,
@@ -51,6 +57,7 @@ SOURCE = ROOT / "data" / "PCD" / "all_raw_points.pcd"
 FUSION = ROOT / "outputs" / "irish_demo" / "pointcloud_extract" / "fusion.json"
 LAST_FUSION = ROOT / "outputs" / "irish_demo" / "last_fusion.json"
 WORKING_CLOUDS = ROOT / "outputs" / "irish_demo" / "working_clouds"
+REPORTS = ROOT / "outputs" / "irish_demo" / "reports"
 CROP_WIREFRAME = "crop-box-preview"
 COLORS = (
     (0.32, 0.79, 0.96),
@@ -104,10 +111,33 @@ def write_working_cloud(cloud, path, source_path=None):
     return path.resolve()
 
 
+SNAPSHOT_NAME = re.compile(r".+_\d{8}_\d{6}_\d+\.pcd$", re.IGNORECASE)
+
+
 def working_snapshot_path(source_path, folder=WORKING_CLOUDS):
     stem = Path(source_path).stem if source_path else "working"
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     return Path(folder) / f"{stem}_{stamp}.pcd"
+
+
+def prune_working_snapshots(keep=None, folder=WORKING_CLOUDS):
+    """Delete automatic vision snapshots. A cloud saved under another name stays."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return ()
+    keep_path = None if keep is None else Path(keep).resolve()
+    removed = []
+    for path in list(folder.iterdir()):
+        if not path.is_file() or SNAPSHOT_NAME.fullmatch(path.name) is None:
+            continue
+        if keep_path is not None and path.resolve() == keep_path:
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            continue
+        removed.append(path)
+    return tuple(removed)
 
 
 def load_vision(path, source):
@@ -720,7 +750,7 @@ class ReviewApp:
         self._row(
             tab,
             self._button("Calculate areas", self._measure),
-            self._button("Export HTML + CSV", self._export),
+            self._button("Export report folder", self._export),
         )
         self.include_camera = self._checkbox(
             "Include trajectory and camera views in HTML", True, lambda _: None
@@ -790,7 +820,7 @@ class ReviewApp:
         self._row(
             tab,
             self._button("Run segmentation + fusion", self._run_vision),
-            self._button("Export camera analysis", self._choose_camera_report),
+            self._button("Export camera folder", self._choose_camera_report),
         )
         tab.add_child(
             gui.Label(
@@ -1169,6 +1199,7 @@ class ReviewApp:
                 return elements, total, load_camera_review(source, path, **camera_options)
 
             manifest, result = run_vision(source, review, frames, manual, progress, validate)
+            prune_working_snapshots(source if edited else None)
             adopted = None
             if edited:
                 loaded = read_cloud(source)
@@ -1854,20 +1885,30 @@ class ReviewApp:
 
     def _export(self):
         try:
-            settings = self._area_settings()
-            if not self.rows or self.measured_settings != settings:
-                raise ValueError("Calculate areas with the current settings before exporting.")
+            self._area_settings()
+            if not any(element.included for element in self.elements.values()):
+                raise ValueError("Include at least one element in the Review tab.")
         except ValueError as exc:
             self._error(str(exc))
             return
-        self._choose("Save area report", ".html", self.export_to, save=True)
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        self._choose(
+            "Export report folder",
+            ".html",
+            self.export_to,
+            save=True,
+            default=REPORTS / "area_report.html",
+        )
 
     def export_to(self, path):
-        settings = self.measured_settings
-        if not self.rows or settings is None or self._area_settings() != settings:
-            self._error("Calculate areas with the current settings before exporting.")
+        try:
+            settings = self._area_settings()
+            included = [replace(element) for element in self.elements.values() if element.included]
+            if not included:
+                raise ValueError("Include at least one element in the Review tab.")
+        except ValueError as exc:
+            self._error(str(exc))
             return
-        rows = self._sorted_rows()
         metadata = {"Source cloud": str(self.source_path)}
         if self.vision_path is not None:
             metadata["Vision fusion manifest"] = str(self.vision_path)
@@ -1875,41 +1916,84 @@ class ReviewApp:
             metadata["Up direction"] = f"{self.up.vector} ({self.up.source})"
         review = self.camera_review if self.include_camera.checked else None
         coverage, manual, cloud = self.coverage, self.manual_frames, self.source
-        up = self.up.vector if self.up else None
+        up = None if self.up is None else np.asarray(self.up.vector, dtype=float).copy()
+        cached = self.area_cache.copy() if self.area_cache_settings == settings else {}
+        field, descending = self.sort_field, self.sort_descending
+        directory = report_pack_path(path)
+
+        def sort_rows(rows):
+            def key(row):
+                if field == "area":
+                    return row.measurement.area if row.measurement.area is not None else -1
+                if field == "status":
+                    return row.measurement.status
+                return getattr(row, field)
+
+            return sorted(rows, key=key, reverse=descending)
 
         def work():
-            camera = None
-            existing = {folder.name for folder in camera_asset_dirs(path)}
-            try:
+            rows = []
+            for index, element in enumerate(included, 1):
+                if index == 1 or index % 5 == 0:
+                    message = f"Measuring element {index} of {len(included)}…"
+                    self.app.post_to_main_thread(
+                        self.window, lambda text=message: self._area_progress(text)
+                    )
+                entry = cached.get(element.id)
+                if entry is None or entry[0] is not element.cloud:
+                    entry = cached[element.id] = (element.cloud, estimate_area(element.cloud, settings))
+                rows.append(ReportRow(
+                    element.id, element.label, element.method, len(element.cloud.points),
+                    entry[1], element.views,
+                ))
+            ordered = sort_rows(rows)
+            written = {}
+
+            def fill(staging):
+                html_path = staging / "report.html"
+                camera = None
                 if review is not None and cloud is not None:
                     camera = export_camera_assets(
-                        path,
+                        html_path,
                         review,
                         manual,
                         coverage,
                         cloud,
                         up=up,
-                        contributing={view for row in rows for view in row.views},
+                        contributing={view for row in ordered for view in row.views},
                     )
-                paths = write_report(path, rows, settings, metadata, camera=camera)
-            except Exception:
-                rollback_camera_assets(path, existing)
-                raise
-            replace_camera_assets(path, camera)
+                gallery = export_element_assets(
+                    html_path, included, ordered, up=up, units=settings.units,
+                )
+                write_report(html_path, ordered, settings, metadata, camera=camera, gallery=gallery)
+                written["camera"] = camera
+
+            publish_report_directory(directory, fill)
+            camera = written.get("camera")
             incomplete = (
                 sum(view.photo is None or view.cloud is None for view in camera.views)
                 if camera
                 else 0
             )
-            return paths, incomplete
+            return directory, incomplete, rows, cached
 
         def apply(result):
-            paths, incomplete = result
-            self.status.text = f"Exported {paths[0].name} and {paths[1].name}"
+            folder, incomplete, rows, cache = result
+            self.area_cache = cache
+            self.area_cache_settings = settings
+            self.rows = rows
+            self.measured_settings = settings
+            self.report_page = 0
+            measured = sum(row.measurement.area is not None for row in rows)
+            self.area_status.text = (
+                f"{settings.mode} | {measured}/{len(rows)} measured | {settings.units}"
+            )
+            self._refresh_area()
+            self.status.text = f"Exported {folder.name}. Zip that folder and open report.html."
             if incomplete:
                 self.status.text += f" | {incomplete} incomplete camera pairs (details in HTML)"
 
-        self._task("Exporting area report and selected camera assets…", work, apply)
+        self._task("Exporting one report folder…", work, apply)
 
     def _choose_camera_report(self):
         if (
@@ -1919,7 +2003,14 @@ class ReviewApp:
         ):
             self._error("Load COLMAP on the Trajectory tab before exporting camera analysis.")
             return
-        self._choose("Save camera analysis", ".html", self.export_camera_report, save=True)
+        REPORTS.mkdir(parents=True, exist_ok=True)
+        self._choose(
+            "Export camera folder",
+            ".html",
+            self.export_camera_report,
+            save=True,
+            default=REPORTS / "camera_report.html",
+        )
 
     def export_camera_report(self, path):
         review, coverage, manual, cloud = (
@@ -1932,26 +2023,24 @@ class ReviewApp:
         metadata = {"Source cloud": str(self.source_path)}
         if self.vision_path is not None:
             metadata["Vision fusion manifest"] = str(self.vision_path)
+        directory = report_pack_path(path)
 
         def work():
-            existing = {folder.name for folder in camera_asset_dirs(path)}
-            assets = None
-            try:
-                assets = export_camera_assets(path, review, manual, coverage, cloud, up=up)
-                # The camera-only report doesn't need to create or overwrite an area CSV.
-                html = write_report(
-                    path, (), AreaSettings(0.18), metadata, camera=assets, include_csv=False
-                )[0]
-            except Exception:
-                rollback_camera_assets(path, existing)
-                raise
-            replace_camera_assets(path, assets)
-            return html
+            def fill(staging):
+                html_path = staging / "report.html"
+                assets = export_camera_assets(html_path, review, manual, coverage, cloud, up=up)
+                write_report(
+                    html_path, (), AreaSettings(0.18), metadata, camera=assets, include_csv=False
+                )
+
+            return publish_report_directory(directory, fill)
 
         self._task(
-            "Exporting camera analysis…",
+            "Exporting one camera folder…",
             work,
-            lambda html: setattr(self.status, "text", f"Exported {html.name}"),
+            lambda folder: setattr(
+                self.status, "text", f"Exported {folder.name}. Zip that folder and open report.html."
+            ),
         )
 
 
