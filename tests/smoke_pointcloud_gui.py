@@ -108,12 +108,21 @@ def main():
         assert frames[0] == "00001.png" and frames[-1] == "03962.png"
         assert review.vision_path == gui_app.FUSION, "Opening the app must not launch inference"
         old_elements, old_working, old_camera = review.elements, review.working, review.camera_review
+        old_source_path = review.source_path
+        fused_sources = []
         errors = []
-        with patch.object(gui_app, "run_vision", side_effect=RuntimeError("test stage failure")), \
+
+        def fail_unedited(source, *_args, **_kwargs):
+            fused_sources.append(Path(source).resolve())
+            raise RuntimeError("test stage failure")
+
+        with patch.object(gui_app, "run_vision", side_effect=fail_unedited), \
                 patch.object(review, "_error", side_effect=errors.append):
             review._run_vision()
             wait(app, lambda: not review.busy, "handling a failed vision run")
         assert errors == ["test stage failure"] and review.vision_path == gui_app.FUSION
+        assert fused_sources == [old_source_path.resolve()]
+        assert review.source_path == old_source_path
         assert review.elements is old_elements and review.working is old_working and review.camera_review is old_camera
         review._suggest_frames()
         assert review.coverage.manual == ("03522.png", "03594.png", "03961.png")
@@ -252,25 +261,67 @@ def main():
         assert "Applied session crop" in review.status.text
         assert {k: len(e.cloud.points) for k, e in review.elements.items()} == cropped_sizes
 
-        def replay_fusion(_source, _review, _frames, _manual, _progress, validate):
-            return gui_app.FUSION, validate(gui_app.FUSION)
+        cropped_working = review.working
+        cropped_count = len(cropped_working.points)
+        original_source_path = review.source_path
+        failed_sources = []
+        crop_errors = []
 
-        working = review.working
-        with patch.object(gui_app, "run_vision", side_effect=replay_fusion):
+        def fail_edited(source, *_args, **_kwargs):
+            failed_sources.append(Path(source).resolve())
+            raise RuntimeError("edited vision failure")
+
+        with patch.object(gui_app, "run_vision", side_effect=fail_edited), \
+                patch.object(review, "_error", side_effect=crop_errors.append):
             review._run_vision()
-            wait(app, lambda: not review.busy, "reapplying crop after a successful vision run")
-        assert review.vision_crop is applied and review.working is working
-        assert "Applied session crop" in review.status.text
-        assert {k: len(e.cloud.points) for k, e in review.elements.items()} == cropped_sizes
-        review._clear_crop_reuse()
-        assert review.vision_crop is None
-        assert not gui_app.crop_path_for(review.source_path).is_file()
-        review.open_vision(gui_app.FUSION)
-        wait(app, lambda: not review.busy, "restoring uncropped vision")
-        assert sum(len(e.cloud.points) for e in review.elements.values()) == original_vision
+            wait(app, lambda: not review.busy, "handling a failed vision run on the cropped cloud")
+        assert crop_errors == ["edited vision failure"]
+        assert failed_sources and failed_sources[0] != original_source_path.resolve()
+        assert failed_sources[0].is_file()
+        assert review.source_path == original_source_path and review.working is cropped_working
+        assert review.camera_review.trajectory is not None
 
-        review._set_crop_reuse(applied)
+        matched_fusion = gui_app.FUSION.with_name("fusion_smoke_working.json")
+
+        def replay_fusion(source, _review, _frames, _manual, _progress, validate):
+            payload = json.loads(gui_app.FUSION.read_text(encoding="utf-8"))
+            payload["pcd"] = str(Path(source).resolve())
+            matched_fusion.write_text(json.dumps(payload), encoding="utf-8")
+            return matched_fusion, validate(matched_fusion)
+
+        try:
+            with patch.object(gui_app, "run_vision", side_effect=replay_fusion):
+                review._run_vision()
+                wait(app, lambda: not review.busy, "reapplying crop after a successful vision run")
+            assert review.vision_crop is applied
+            assert review.source_path != original_source_path and review.source_path.is_file()
+            assert review.working is review.source and len(review.working.points) == cropped_count
+            assert "Applied session crop" in review.status.text
+            assert {k: len(e.cloud.points) for k, e in review.elements.items()} == cropped_sizes
+            assert review.camera_review.trajectory is not None
+            review._clear_crop_reuse()
+            assert review.vision_crop is None
+            assert not gui_app.crop_path_for(review.source_path).is_file()
+            review.open_vision(matched_fusion)
+            wait(app, lambda: not review.busy, "restoring uncropped vision")
+            assert sum(len(e.cloud.points) for e in review.elements.values()) == original_vision
+        finally:
+            matched_fusion.unlink(missing_ok=True)
+
         with TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "saved_working.pcd"
+            original_stat = original_source_path.stat()
+            review.save_working_cloud(saved)
+            wait(app, lambda: not review.busy, "saving the working cloud")
+            assert saved.is_file() and review.source_path == saved.resolve()
+            assert original_source_path.stat().st_mtime_ns == original_stat.st_mtime_ns
+            assert original_source_path.stat().st_size == original_stat.st_size
+            assert review.camera_review.trajectory is not None
+            refused = []
+            with patch.object(review, "_error", side_effect=refused.append):
+                review.save_working_cloud(review.source_path)
+                wait(app, lambda: not review.busy, "refusing to overwrite the active source")
+            assert refused and "not overwritten" in refused[0]
             other = Path(tmp) / "other.pcd"
             sample = source.uniform_down_sample(10_000)
             assert gui_app.o3d.io.write_point_cloud(str(other), sample)

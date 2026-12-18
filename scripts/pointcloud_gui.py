@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from colorsys import hsv_to_rgb
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -33,6 +34,8 @@ from pointcloud_trajectory import (
     frame_analysis,
     load_camera_review,
     natural_key,
+    resolve_colmap_folder,
+    resolve_colmap_model_file,
     plan_coverage,
     plan_library_coverage,
     replace_camera_assets,
@@ -47,6 +50,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "data" / "PCD" / "all_raw_points.pcd"
 FUSION = ROOT / "outputs" / "irish_demo" / "pointcloud_extract" / "fusion.json"
 LAST_FUSION = ROOT / "outputs" / "irish_demo" / "last_fusion.json"
+WORKING_CLOUDS = ROOT / "outputs" / "irish_demo" / "working_clouds"
 CROP_WIREFRAME = "crop-box-preview"
 COLORS = (
     (0.32, 0.79, 0.96),
@@ -83,6 +87,27 @@ def read_cloud(path):
     if not cloud.has_points():
         raise ValueError(f"No finite points in {path}")
     return cloud
+
+
+def write_working_cloud(cloud, path, source_path=None):
+    """Write the in-memory working cloud to a new PCD. Never overwrite the loaded source."""
+    path = Path(path)
+    if path.suffix.lower() != ".pcd":
+        path = path.with_suffix(".pcd")
+    if cloud is None or not cloud.has_points():
+        raise ValueError("Working cloud has no points to save")
+    if source_path is not None and path.resolve() == Path(source_path).resolve():
+        raise ValueError("Choose a new file; the original source cloud is not overwritten")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not o3d.io.write_point_cloud(str(path), cloud):
+        raise OSError(f"Could not write point cloud: {path}")
+    return path.resolve()
+
+
+def working_snapshot_path(source_path, folder=WORKING_CLOUDS):
+    stem = Path(source_path).stem if source_path else "working"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return Path(folder) / f"{stem}_{stamp}.pcd"
 
 
 def load_vision(path, source):
@@ -390,6 +415,10 @@ class ReviewApp:
             tab,
             self._button("Downsample", self._downsample),
             self._button("Reset working cloud", self._reset_working),
+        )
+        tab.add_child(self._button("Save working cloud as...", self._choose_working_save))
+        tab.add_child(
+            gui.Label("Saves a new PCD and switches to it. The original source file is not overwritten.")
         )
         self.neighbors = self._number(tab, "Outlier neighbors", 20, integer=True)
         self.std_ratio = self._number(tab, "Outlier std. ratio", 2)
@@ -730,6 +759,19 @@ class ReviewApp:
         tab.add_child(self.trajectory_info)
         self.trajectory_note = gui.Label("")
         tab.add_child(self.trajectory_note)
+        self._row(
+            tab,
+            self._button("Load COLMAP folder", self._choose_colmap_folder),
+            self._button("Load images.txt", self._choose_colmap_images),
+        )
+        self._row(
+            tab,
+            self._button("Load cameras.txt", self._choose_colmap_cameras),
+            self._button("Load image folder", self._choose_image_dir),
+        )
+        tab.add_child(
+            gui.Label("Load COLMAP after opening a custom cloud. The default Irish Demo scan already uses data/Colmap.")
+        )
         self.manual_input = gui.TextEdit()
         self.manual_input.placeholder_text = "Comma-separated COLMAP frame names"
         self._row(tab, gui.Label("Manual picks"), self.manual_input)
@@ -749,6 +791,11 @@ class ReviewApp:
             tab,
             self._button("Run segmentation + fusion", self._run_vision),
             self._button("Export camera analysis", self._choose_camera_report),
+        )
+        tab.add_child(
+            gui.Label(
+                "Vision fusion uses the current working cloud. An edited cloud is written to a new PCD first."
+            )
         )
         tab.add_child(gui.Label("Apply sampling to review a frame list before processing."))
         self.trajectory_chart = gui.ImageWidget()
@@ -772,6 +819,78 @@ class ReviewApp:
         tab.add_child(self.trajectory_details)
         tab.add_child(self.trajectory_list)
         tab.add_child(self.trajectory_detail_note)
+
+    def _require_open_cloud(self):
+        if self.source_path is None:
+            self._error("Open a point cloud first.")
+            return False
+        return True
+
+    def _choose_colmap_folder(self):
+        if self._require_open_cloud():
+            self._choose("COLMAP folder", "", self.load_colmap_folder, directory=True)
+
+    def _choose_colmap_images(self):
+        if self._require_open_cloud():
+            self._choose("COLMAP images.txt", ".txt", self.load_colmap_images)
+
+    def _choose_colmap_cameras(self):
+        if self._require_open_cloud():
+            self._choose("COLMAP cameras.txt", ".txt", self.load_colmap_cameras)
+
+    def _choose_image_dir(self):
+        if self._require_open_cloud():
+            self._choose("COLMAP image folder", "", self.load_image_dir, directory=True)
+
+    def _apply_camera_options(self, images_txt=None, cameras_txt=None, image_dir=None):
+        if images_txt is not None:
+            self.camera_options["images_txt"] = Path(images_txt)
+        if cameras_txt is not None:
+            self.camera_options["cameras_txt"] = Path(cameras_txt)
+        if image_dir is not None:
+            self.camera_options["image_dir"] = Path(image_dir)
+        source, vision = self.source_path, self.vision_path
+
+        def work():
+            return self._camera_inputs(source, vision)
+
+        def apply(review):
+            self._set_camera_review(review)
+            if review.trajectory is None:
+                self._error(review.notes[0] if review.notes else "COLMAP poses could not be loaded.")
+                return
+            photos = len(review.trajectory.available)
+            self.status.text = (
+                f"Loaded COLMAP: {len(review.trajectory.names):,} poses, {photos:,} local images"
+            )
+
+        self._task("Loading COLMAP…", work, apply)
+
+    def load_colmap_folder(self, path):
+        try:
+            images_txt, cameras_txt, image_dir = resolve_colmap_folder(path)
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._apply_camera_options(images_txt, cameras_txt, image_dir)
+
+    def load_colmap_images(self, path):
+        try:
+            images_txt, cameras_txt, image_dir = resolve_colmap_model_file(path)
+        except ValueError as exc:
+            self._error(str(exc))
+            return
+        self._apply_camera_options(images_txt, cameras_txt, image_dir)
+
+    def load_colmap_cameras(self, path):
+        self.load_colmap_images(path)
+
+    def load_image_dir(self, path):
+        path = Path(path)
+        if not path.is_dir():
+            self._error(f"Image folder not found: {path}")
+            return
+        self._apply_camera_options(image_dir=path)
 
     def _camera_inputs(self, path, vision):
         try:
@@ -917,7 +1036,7 @@ class ReviewApp:
 
     def _sample_library(self):
         if self.camera_review is None or self.camera_review.trajectory is None:
-            self._error("Load a cloud with COLMAP poses before sampling.")
+            self._error("Load COLMAP on the Trajectory tab before sampling.")
             return
         try:
             self.coverage = plan_library_coverage(
@@ -934,7 +1053,7 @@ class ReviewApp:
 
     def _suggest_frames(self):
         if self.camera_review is None or self.camera_review.trajectory is None:
-            self._error("Load a cloud with COLMAP poses before suggesting frames.")
+            self._error("Load COLMAP on the Trajectory tab before suggesting frames.")
             return
         manual = self._entered_manual_frames()
         count = self.addition_count.int_value
@@ -967,25 +1086,102 @@ class ReviewApp:
         ready = chosen & self.camera_review.trajectory.yolo_frames
         return tuple(sorted(ready, key=natural_key)), chosen - ready
 
+    def _camera_reload_options(self):
+        options = dict(self.camera_options)
+        review = self.camera_review
+        if review is None:
+            return options
+        for key in ("images_txt", "cameras_txt", "image_dir"):
+            if options.get(key) is None:
+                options[key] = getattr(review, key)
+        return options
+
+    def _adopt_working_source(self, path, cloud, map_points, *, rebuild=True):
+        path = Path(path).resolve()
+        stale_vision = (
+            self.vision_path is not None and not fusion_matches_source(self.vision_path, path)
+        )
+        self.source_path = path
+        self.source = cloud
+        self.working = cloud
+        self.map_points = map_points
+        if stale_vision:
+            self.vision_path = None
+        self._source_updated()
+        if rebuild:
+            self._rebuild_scene()
+            self._invalidate_area()
+        return stale_vision
+
+    def _choose_working_save(self):
+        if self.working is None:
+            self._error("Open a point cloud first.")
+            return
+        stem = self.source_path.stem if self.source_path is not None else "working"
+        default = WORKING_CLOUDS / f"{stem}_working.pcd"
+        self._choose("Save working cloud", ".pcd", self.save_working_cloud, save=True, default=default)
+
+    def save_working_cloud(self, path):
+        if self.working is None:
+            self._error("Open a point cloud first.")
+            return
+        cloud, source_path = self.working, self.source_path
+
+        def work():
+            saved = write_working_cloud(cloud, path, source_path)
+            loaded = read_cloud(saved)
+            return saved, loaded, sample_map_cloud(loaded)
+
+        def apply(result):
+            saved, loaded, map_points = result
+            stale = self._adopt_working_source(saved, loaded, map_points)
+            extra = " Rerun vision on this cloud." if stale else ""
+            self.status.text = f"Saved working cloud to {saved.name}.{extra}"
+
+        self._task("Saving working cloud…", work, apply)
+
     def _run_vision(self):
         frames, omitted = self._planned_frames()
-        if self.source_path is None or not frames:
-            self._error("Load a cloud and apply a selection with usable camera frames first.")
+        if self.source_path is None or self.working is None or not frames:
+            self._error("Load a cloud, load COLMAP if needed, and apply a selection with usable camera frames first.")
             return
-        source, review, manual = self.source_path, self.camera_review, self.manual_frames
+        original_path, working = self.source_path, self.working
+        edited = working is not self.source
+        review, manual = self.camera_review, self.manual_frames
         applied_crop = self.vision_crop
+        camera_options = self._camera_reload_options()
 
         def progress(message):
             self.app.post_to_main_thread(self.window, lambda: self._area_progress(message))
 
-        def validate(path):
-            elements, total = load_vision_for_review(
-                path, source, applied_crop, require_elements=True
-            )
-            return elements, total, load_camera_review(source, path, **self.camera_options)
+        def work():
+            if edited:
+                source = write_working_cloud(
+                    working, working_snapshot_path(original_path), original_path
+                )
+            else:
+                source = original_path
+
+            def validate(path):
+                elements, total = load_vision_for_review(
+                    path, source, applied_crop, require_elements=True
+                )
+                return elements, total, load_camera_review(source, path, **camera_options)
+
+            manifest, result = run_vision(source, review, frames, manual, progress, validate)
+            adopted = None
+            if edited:
+                loaded = read_cloud(source)
+                adopted = source, loaded, sample_map_cloud(loaded)
+            return manifest, result, adopted
 
         def apply(result):
-            path, (elements, total, camera_review) = result
+            path, (elements, total, camera_review), adopted = result
+            snapshot_note = ""
+            if adopted is not None:
+                saved, loaded, map_points = adopted
+                self._adopt_working_source(saved, loaded, map_points, rebuild=False)
+                snapshot_note = f" from working cloud {saved.name}"
             self.vision_path = path
             self.camera_review = camera_review
             self.trajectory_note.text = camera_review.notes[0] if camera_review.notes else ""
@@ -993,17 +1189,13 @@ class ReviewApp:
             self._replace_method("vision", elements)
             self._refresh_trajectory()
             self.status.text = (
-                f"{vision_load_message(elements, total, applied_crop)} "
+                f"{vision_load_message(elements, total, applied_crop)}{snapshot_note} "
                 f"({len(frames)} frames; {len(omitted)} omitted)"
             )
             self.status.tooltip = f"{path}\nLog: {path.parent.parent / 'pipeline.log'}"
             self._remember_current_fusion()
 
-        self._task(
-            "Starting segmentation and fusion…",
-            lambda: run_vision(source, review, frames, manual, progress, validate),
-            apply,
-        )
+        self._task("Starting segmentation and fusion…", work, apply)
 
     def save_frame_list(self, path):
         if self.camera_review is None or self.camera_review.trajectory is None:
@@ -1032,12 +1224,18 @@ class ReviewApp:
             ),
         )
 
-    def _choose(self, title, extensions, action, save=False):
+    def _choose(self, title, extensions, action, save=False, default=None, directory=False):
         if self.busy:
             return
-        kind = gui.FileDialog.SAVE if save else gui.FileDialog.OPEN
+        if directory:
+            kind = gui.FileDialog.OPEN_DIR
+        else:
+            kind = gui.FileDialog.SAVE if save else gui.FileDialog.OPEN
         dialog = gui.FileDialog(kind, title, self.window.theme)
-        dialog.add_filter(extensions, title)
+        if not directory:
+            dialog.add_filter(extensions, title)
+        if default is not None:
+            dialog.set_path(str(default))
         dialog.set_on_cancel(self.window.close_dialog)
 
         def done(filename):
@@ -1719,7 +1917,7 @@ class ReviewApp:
             or self.camera_review is None
             or self.camera_review.trajectory is None
         ):
-            self._error("Load a cloud with COLMAP poses before exporting camera analysis.")
+            self._error("Load COLMAP on the Trajectory tab before exporting camera analysis.")
             return
         self._choose("Save camera analysis", ".html", self.export_camera_report, save=True)
 

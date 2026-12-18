@@ -174,6 +174,54 @@ def yolo_command(names, image_dir=None):
     return f".\\vision\\Scripts\\python.exe scripts\\yolo_segment_images.py{folder} --images {args}"
 
 
+def _existing_dir(path):
+    path = Path(path)
+    return path.resolve() if path.is_dir() else None
+
+
+def _colmap_image_dir(*candidates):
+    for candidate in candidates:
+        found = _existing_dir(candidate)
+        if found is not None:
+            return found
+    return None
+
+
+def resolve_colmap_folder(folder):
+    """Find COLMAP poses, intrinsics, and photos from a project or sparse-model folder."""
+    folder = Path(folder).resolve()
+    if not folder.is_dir():
+        raise ValueError(f"COLMAP folder not found: {folder}")
+    layouts = (
+        (folder / "sparse" / "0", (folder / "images",)),
+        (folder / "sparse", (folder / "images", folder.parent / "images")),
+        (folder, (folder / "images", folder.parent / "images", folder.parent.parent / "images")),
+    )
+    for model, image_dirs in layouts:
+        images_txt, cameras_txt = model / "images.txt", model / "cameras.txt"
+        if images_txt.is_file() and cameras_txt.is_file():
+            return images_txt.resolve(), cameras_txt.resolve(), _colmap_image_dir(*image_dirs)
+    raise ValueError(
+        "No COLMAP images.txt and cameras.txt found. Choose the Colmap folder, sparse/0, or the model folder."
+    )
+
+
+def resolve_colmap_model_file(path):
+    """Resolve the sibling COLMAP files after the user picks images.txt or cameras.txt."""
+    path = Path(path).resolve()
+    if path.name not in {"images.txt", "cameras.txt"} or not path.is_file():
+        raise ValueError("Choose a COLMAP images.txt or cameras.txt file")
+    images_txt, cameras_txt = path.with_name("images.txt"), path.with_name("cameras.txt")
+    if not images_txt.is_file() or not cameras_txt.is_file():
+        raise ValueError(f"COLMAP model folder is missing images.txt or cameras.txt: {path.parent}")
+    image_dir = _colmap_image_dir(
+        path.parent / "images",
+        path.parent.parent / "images",
+        path.parent.parent.parent / "images",
+    )
+    return images_txt.resolve(), cameras_txt.resolve(), image_dir
+
+
 def load_camera_review(source, fusion=None, *, images_txt=None, cameras_txt=None, image_dir=None):
     """Resolve effective camera inputs without assuming calibration for custom runs."""
     manifest = json.loads(fusion.read_text(encoding="utf-8-sig")) if fusion is not None else {}
@@ -236,12 +284,12 @@ def load_camera_review(source, fusion=None, *, images_txt=None, cameras_txt=None
     cameras_txt = path("cameras_txt", cameras_txt, DEFAULT_CAMERAS_TXT if demo else None)
     images_txt = path("images_txt", images_txt, DEFAULT_IMAGES_TXT if demo else None)
     if image_dir is None or not image_dir.is_dir():
-        notes.append("Image folder unavailable. Set --image-dir to enable frame suggestions and photo export.")
+        notes.append("Image folder unavailable. Load COLMAP on the Trajectory tab, or set --image-dir.")
     if cameras_txt is None or not cameras_txt.is_file():
-        notes.append("Intrinsics unavailable. Set --cameras-txt to enable matched cloud renders.")
+        notes.append("Intrinsics unavailable. Load COLMAP on the Trajectory tab, or set --cameras-txt.")
     trajectory = None
     if images_txt is None or not images_txt.is_file():
-        notes.append("COLMAP poses unavailable. Set --images-txt to plot the trajectory.")
+        notes.append("COLMAP poses unavailable. Load COLMAP on the Trajectory tab, or set --images-txt.")
     else:
         try:
             trajectory = Trajectory.from_poses(read_image_poses(images_txt), image_dir)

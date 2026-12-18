@@ -32,6 +32,8 @@ The Irish Demo checkpoint labels, in ID order, are `windows`, `wooden floor`, `g
 
 A normal launch of the default scan reopens the last fusion that loaded successfully. The first launch, or a launch after that file is removed, opens `outputs/irish_demo/pointcloud_extract/fusion.json` when it exists.
 
+`--images-txt`, `--cameras-txt`, and `--image-dir` still override COLMAP paths at launch. In the GUI, use **Load COLMAP folder** on the Trajectory tab instead of restarting.
+
 ## GUI workflow
 
 ### 1. Review the loaded fusion
@@ -44,6 +46,8 @@ The **Review** tab lists vision elements. Toggle **Source / working**, **Vision*
 
 Open **Trajectory**. The map shows the COLMAP path on a sampled cloud. The strip is cumulative 3D distance in native units. The frame list marks planned picks, frames recorded by YOLO, and frames that contributed points to fusion.
 
+The default Irish Demo scan loads `data/Colmap` automatically. After **Open cloud** on any other PCD, click **Load COLMAP folder** and choose the COLMAP project folder, `sparse/0`, or the model folder that contains `images.txt` and `cameras.txt`. You can also load `images.txt`, `cameras.txt`, or the image folder separately. The cloud must already be aligned with those poses, and image file names must match `images.txt`.
+
 The app starts with about one view per 50 usable photos. Change **Usable photos per view** and click **Sample whole library**, or set **From**, **Through**, and **Additional frames**, then click **Suggest in range**. Sampling uses pose and photo availability. It does not judge photo quality, heading, or overlap.
 
 Prefer frames that show a whole element, stand farther from the wall, face an elevation, and are spaced along the walk. Neighboring frames such as `03522.png` and `03523.png` repeat the same facade.
@@ -54,7 +58,9 @@ Prefer frames that show a whole element, stand farther from the wall, face an el
 
 Click **Run segmentation + fusion**. Opening the GUI does not run inference. Progress appears in the status bar. Each attempt is saved under `outputs/irish_demo/vision_runs/run_<id>/` with a `pipeline.log`.
 
-A successful run replaces the vision layer and becomes the fusion that the next launch opens. The working cloud and geometry stay as they are. A failed run, or a run with no reviewable elements, leaves the current vision layer in place.
+Vision fusion uses the current working cloud. If that cloud is still the loaded source, fusion reads the original PCD. If you downsampled, cropped, or otherwise edited the working cloud, the GUI first writes a new file under `outputs/irish_demo/working_clouds/` and fuses that snapshot. A successful edited run then switches the active source to the snapshot. The original scan is not overwritten.
+
+A successful run replaces the vision layer. For the default unedited scan, it also becomes the fusion that the next launch opens. Geometry stays as it is. A failed run, or a run with no reviewable elements, leaves the current vision layer, source, and working cloud in place.
 
 **Load fusion.json** opens an older run. **Export YOLO list** writes the selected frames for a separate segmentation command.
 
@@ -72,11 +78,66 @@ Cropping changes the current review. It does not edit the original PCD or fusion
 
 Open **Processing**. Confirm an up direction with **Manual up XYZ** (`0, 0, 1` is only a starting value) or **Load calibrated IMU JSON**, then click **Segment structure**.
 
-The same tab can downsample, remove statistical outliers, or split the working cloud or a selected element with DBSCAN. Working-cloud clustering uses a voxelized copy. Splitting an element replaces it with clusters. Gray noise is hidden and excluded by default. Editing the working cloud drops stale geometry proposals and leaves the vision results and the original source in place.
+The same tab can downsample, remove statistical outliers, or split the working cloud or a selected element with DBSCAN. Working-cloud clustering uses a voxelized copy. Splitting an element replaces it with clusters. Gray noise is hidden and excluded by default. Editing the working cloud drops stale geometry proposals and leaves the vision results in place until you rerun fusion.
+
+**Save working cloud as...** writes the current working cloud to a new PCD and switches the GUI to that file. The original source file is not overwritten. **Reset working cloud** then restores the saved file. Reopen the original scan to go back to it.
 
 ![Processing tab for cleanup and structure proposals](docs/screenshots/processing.png)
 
 Geometry proposals are walls, floors, ceilings, and beam candidates. They are review labels, not verified building components. Unclassified points are hidden and excluded by default.
+
+#### How geometry proposals work
+
+**Segment structure** uses only the current working cloud and a confirmed up direction. YOLO labels are not used. A wrong up direction swaps or mislabels floors, walls, and ceilings.
+
+Default settings:
+
+| Setting | Default | Role |
+|---------|---------|------|
+| Geometry analysis voxel | `0.06` | Downsample before plane fitting |
+| Plane tolerance | `0.035` | RANSAC inlier distance |
+| Patch split radius | `0.18` | DBSCAN radius for connected patches |
+| Minimum patch points | `50` | Smallest kept plane or leftover cluster |
+| Maximum planes | `24` | Code default; not a GUI field |
+
+The analysis then:
+
+1. Voxel-downsamples the working cloud.
+2. Measures height along up and keeps the 2nd to 98th percentile as the room height range.
+3. Repeatedly fits a RANSAC plane to remaining points, up to 24 planes.
+4. Splits each plane into connected patches with DBSCAN.
+5. Labels a wide enough patch from its normal and median height:
+   - within 18 degrees of horizontal and near the bottom: `floor`
+   - within 18 degrees of horizontal and near the top: `ceiling`
+   - within 18 degrees of vertical: `wall`
+   - otherwise, or if the patch is too narrow: `unclassified`
+6. Clusters leftover non-plane points.
+7. Promotes a long, thin, nearly horizontal unclassified patch to `beam candidate` if it sits just below nearby ceiling points along most of its length.
+8. Shows the patches as review elements. Unclassified stays hidden and excluded by default.
+
+```mermaid
+flowchart TD
+  workingCloud[Working cloud] --> voxel[Voxel downsample]
+  upDir[Confirmed up direction] --> height[Height range along up]
+  voxel --> height
+  voxel --> ransac[RANSAC plane fit]
+  ransac --> dbscan[Split plane into patches]
+  dbscan --> labelPatch{Patch wide enough?}
+  labelPatch -->|no| unclassified[unclassified]
+  labelPatch -->|yes| orient{Normal vs up}
+  orient -->|near horizontal and low| floor[floor]
+  orient -->|near horizontal and high| ceiling[ceiling]
+  orient -->|near vertical| wall[wall]
+  orient -->|other tilt| unclassified
+  ransac --> leftovers[Leftover non-plane points]
+  leftovers --> leftoverClusters[Cluster leftovers]
+  leftoverClusters --> unclassified
+  ceiling --> beamCheck[Long thin member below ceiling]
+  unclassified --> beamCheck
+  beamCheck -->|yes| beam[beam candidate]
+  beamCheck -->|no| unclassified
+```
+
 
 ### 6. Measure and export areas
 
@@ -104,7 +165,7 @@ That writes `outputs/irish_demo/splats/scene.ply`, `scene.json`, and `index.html
 
 The last successful fusion for the default scan is stored in `outputs/irish_demo/last_fusion.json`. The next `scripts/pointcloud_gui.py` launch opens that manifest when the file still exists and matches the source cloud. If it is missing or invalid, the app falls back to `outputs/irish_demo/pointcloud_extract/fusion.json`.
 
-These stay in the current session:
+These stay in the current session unless you save the working cloud:
 
 - working-cloud edits
 - geometry proposals and clusters
@@ -112,6 +173,8 @@ These stay in the current session:
 - report include and exclude choices
 - calculated areas
 - vision crop reuse
+
+A saved working cloud, or a snapshot written for an edited vision run, can be reopened later with **Open cloud**.
 
 `--fusion path\to\fusion.json` still overrides the remembered file. A custom `--pcd` does not load the Irish Demo pointer.
 
@@ -189,6 +252,7 @@ scripts/pointcloud_splats.py
 docs/screenshots/                    # workflow images in this README
 outputs/irish_demo/last_fusion.json  # last fusion opened by the GUI
 outputs/irish_demo/vision_runs/      # one folder per GUI run
+outputs/irish_demo/working_clouds/   # working-cloud snapshots used by vision
 ```
 
 ## Verification

@@ -553,6 +553,7 @@ class TrajectoryTests(unittest.TestCase):
             custom = trajectory.load_camera_review(root / "custom.pcd", manifest)
             self.assertIsNone(custom.trajectory)
             self.assertTrue(any("--images-txt" in note for note in custom.notes))
+            self.assertTrue(any("Load COLMAP" in note for note in custom.notes))
             payload.update(images_txt=str(poses), cameras_txt=str(intrinsics), image_dir=str(root))
             manifest.write_text(json.dumps(payload), encoding="utf-8")
             custom = trajectory.load_camera_review(root / "custom.pcd", manifest)
@@ -562,6 +563,37 @@ class TrajectoryTests(unittest.TestCase):
             self.assertFalse(custom.fused)
             self.assertTrue(np.allclose(fusion.read_cameras(intrinsics)[1]["K"],
                                         [[4, 0, 4], [0, 4, 4], [0, 0, 1]]))
+
+    def test_resolve_colmap_folder_and_model_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Colmap"
+            model = root / "sparse" / "0"
+            images = root / "images"
+            model.mkdir(parents=True)
+            images.mkdir()
+            (model / "images.txt").write_text("1 1 0 0 0 0 0 0 1 1.png\n\n", encoding="utf-8")
+            (model / "cameras.txt").write_text("1 SIMPLE_PINHOLE 8 8 4 4 4\n", encoding="utf-8")
+            self.assertEqual(
+                trajectory.resolve_colmap_folder(root),
+                ((model / "images.txt").resolve(), (model / "cameras.txt").resolve(), images.resolve()),
+            )
+            self.assertEqual(
+                trajectory.resolve_colmap_folder(model),
+                ((model / "images.txt").resolve(), (model / "cameras.txt").resolve(), images.resolve()),
+            )
+            self.assertEqual(
+                trajectory.resolve_colmap_model_file(model / "cameras.txt"),
+                ((model / "images.txt").resolve(), (model / "cameras.txt").resolve(), images.resolve()),
+            )
+            with self.assertRaisesRegex(ValueError, "COLMAP folder not found"):
+                trajectory.resolve_colmap_folder(Path(tmp) / "missing")
+            loaded = trajectory.load_camera_review(
+                Path(tmp) / "custom.pcd",
+                images_txt=model / "images.txt",
+                cameras_txt=model / "cameras.txt",
+                image_dir=images,
+            )
+            self.assertEqual(loaded.trajectory.names, ("1.png",))
 
     def test_camera_render_occludes_farther_points_across_chunks(self):
         points = np.array([[0, 0, 3], [0, 0, 1], [1, 0, 1], [0, 0, -1]], dtype=float)
@@ -685,6 +717,37 @@ class TrajectoryTests(unittest.TestCase):
             self.assertTrue(previous_folder.is_dir())
             self.assertTrue((root / unquote(gallery.plot)).is_file())
             self.assertFalse(unpublished_folder.exists())
+
+
+class WorkingCloudSaveTests(unittest.TestCase):
+    def _colored_cloud(self):
+        sample = cloud([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+        sample.colors = o3d.utility.Vector3dVector(np.tile([0.2, 0.4, 0.6], (3, 1)))
+        return sample
+
+    def test_write_working_cloud_keeps_colors_and_refuses_the_source_path(self):
+        sample = self._colored_cloud()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "scan.pcd"
+            saved = root / "scan_working.pcd"
+            self.assertTrue(o3d.io.write_point_cloud(str(source), sample))
+            original = source.read_bytes()
+            with self.assertRaisesRegex(ValueError, "not overwritten"):
+                review.write_working_cloud(sample, source, source)
+            self.assertEqual(source.read_bytes(), original)
+            written = review.write_working_cloud(sample, saved, source)
+            loaded = review.read_cloud(written)
+            self.assertEqual(written, saved.resolve())
+            self.assertEqual(len(loaded.points), 3)
+            np.testing.assert_allclose(np.asarray(loaded.colors), np.asarray(sample.colors), atol=1 / 255)
+            self.assertEqual(source.read_bytes(), original)
+
+    def test_snapshot_path_uses_the_source_stem(self):
+        path = review.working_snapshot_path(Path("all_raw_points.pcd"), folder=Path("working_clouds"))
+        self.assertEqual(path.parent, Path("working_clouds"))
+        self.assertTrue(path.name.startswith("all_raw_points_"))
+        self.assertEqual(path.suffix, ".pcd")
 
 
 if __name__ == "__main__":
